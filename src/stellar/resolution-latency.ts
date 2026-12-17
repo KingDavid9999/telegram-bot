@@ -41,6 +41,16 @@ export interface ConflictingTerminalEvents {
   reason: "resolved_and_cancelled" | "multiple_resolutions" | "multiple_cancellations";
 }
 
+export interface ResolutionLatencyOptions {
+  /**
+   * Builds a per-event identity component from a `DecodedEvent`. Defaults to
+   * `${contractId}:${source}`, which keeps identical numeric claim IDs from
+   * different contracts separate. Include the network when events from more
+   * than one network can be mixed in the same call.
+   */
+  identity?: (event: DecodedEvent) => string;
+}
+
 export interface ResolutionLatencyReport {
   resolved: LatencyGroup;
   cancelled: LatencyGroup;
@@ -91,6 +101,12 @@ interface Marker {
 function earlier(a: Marker, b: Marker): boolean {
   return a.ledger < b.ledger || (a.ledger === b.ledger && a.at < b.at);
 }
+function defaultIdentity(event: DecodedEvent): string {
+  const contract = typeof event.contractId === "string" ? event.contractId : "";
+  const source = typeof event.source === "string" ? event.source : "";
+  return `${contract}:${source}`;
+}
+
 function buildGroup(claims: ClaimLatency[]): LatencyGroup {
   return {
     claims,
@@ -114,10 +130,16 @@ function buildGroup(claims: ClaimLatency[]): LatencyGroup {
  * Uses integer math only. Groups with no claims report `summary: null` and
  * `empty: true` rather than zero percentiles.
  */
-export function resolutionLatency(events: readonly DecodedEvent[]): ResolutionLatencyReport {
-  const creations = new Map<number, Marker>();
-  const resolutions = new Map<number, Marker[]>();
-  const cancellations = new Map<number, Marker[]>();
+export function resolutionLatency(
+  events: readonly DecodedEvent[],
+  options: ResolutionLatencyOptions = {},
+): ResolutionLatencyReport {
+  const identityOf = options.identity ?? defaultIdentity;
+  // Keyed by `${identity}:${claimId}` so equal claim ids from different contracts stay separate.
+  const claimIds = new Map<string, number>();
+  const creations = new Map<string, Marker>();
+  const resolutions = new Map<string, Marker[]>();
+  const cancellations = new Map<string, Marker[]>();
 
   for (const event of events) {
     const payload = event.payload;
@@ -130,26 +152,28 @@ export function resolutionLatency(events: readonly DecodedEvent[]): ResolutionLa
       continue;
     }
 
+    const key = `${identityOf(event)}:${claimId}`;
+    claimIds.set(key, claimId);
     const marker: Marker = { at: Math.trunc(event.at), ledger: Math.trunc(event.ledger) };
 
     if (payload.name === "claim_created") {
-      const existing = creations.get(claimId);
+      const existing = creations.get(key);
       if (!existing || earlier(marker, existing)) {
-        creations.set(claimId, marker);
+        creations.set(key, marker);
       }
     } else if (payload.name === "claim_resolved") {
-      const list = resolutions.get(claimId) ?? [];
+      const list = resolutions.get(key) ?? [];
       list.push(marker);
-      resolutions.set(claimId, list);
+      resolutions.set(key, list);
     } else if (payload.name === "claim_cancelled") {
-      const list = cancellations.get(claimId) ?? [];
+      const list = cancellations.get(key) ?? [];
       list.push(marker);
-      cancellations.set(claimId, list);
+      cancellations.set(key, list);
     }
   }
 
   // All known claimIds across any event type
-  const allClaimIds = new Set<number>([
+  const allKeys = new Set<string>([
     ...creations.keys(),
     ...resolutions.keys(),
     ...cancellations.keys(),
@@ -160,10 +184,11 @@ export function resolutionLatency(events: readonly DecodedEvent[]): ResolutionLa
   const conflicts: ConflictingTerminalEvents[] = [];
   let excludedCount = 0;
 
-  for (const claimId of allClaimIds) {
-    const creation = creations.get(claimId);
-    const resolutionList = resolutions.get(claimId) ?? [];
-    const cancellationList = cancellations.get(claimId) ?? [];
+  for (const key of allKeys) {
+    const claimId = claimIds.get(key)!;
+    const creation = creations.get(key);
+    const resolutionList = resolutions.get(key) ?? [];
+    const cancellationList = cancellations.get(key) ?? [];
 
     // Contradictory terminal events: surface explicitly, never pick silently.
     let conflictReason: ConflictingTerminalEvents["reason"] | null = null;

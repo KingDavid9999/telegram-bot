@@ -19,6 +19,14 @@ export type VolumeBucketUnit = "hour" | "day";
 
 export interface VolumeSeriesOptions {
   bucket: VolumeBucketUnit;
+  /**
+   * Builds a per-event identity component from a `DecodedEvent`. When omitted,
+   * the key derives from the event's `contractId` and `source`, which is what
+   * separates identical numeric IDs coming from different contracts. Include
+   * the network here if a multi-network feed is ever merged, e.g.
+   * `(e) => \`${network}:${e.contractId}:${e.source}\``.
+   */
+  identity?: (event: DecodedEvent) => string;
 }
 
 /**
@@ -31,6 +39,8 @@ export interface VolumeBucket {
   timestamp: string;
   /** Unix timestamp in seconds for the start of the bucket. */
   startAt: number;
+  /** Composite identity (default `${contractId}:${source}`) of the aggregate this bucket belongs to. */
+  identityKey: string;
   /** Cumulative challenge stakes within the bucket formatted as bigint string. */
   challengeStakeTotal: string;
   /** Cumulative squad deposits within the bucket formatted as bigint string. */
@@ -159,6 +169,12 @@ export function toIntegerAmount(val: unknown): bigint {
  * `at` timestamp are skipped and counted in `skippedWithoutAt`.
  * Accumulates volume strictly using integer atomic USDC amounts (bigint).
  */
+function defaultIdentity(event: DecodedEvent): string {
+  const contract = typeof event.contractId === "string" ? event.contractId : "";
+  const source = typeof event.source === "string" ? event.source : "";
+  return `${contract}:${source}`;
+}
+
 export function volumeSeries(
   events: readonly DecodedEvent[] | null | undefined,
   options: VolumeSeriesOptions,
@@ -169,6 +185,7 @@ export function volumeSeries(
   }
 
   const stepSeconds = bucketUnit === "hour" ? SECONDS_PER_HOUR : SECONDS_PER_DAY;
+  const identityOf = options.identity ?? defaultIdentity;
 
   let skippedWithoutAt = 0;
   let processedEvents = 0;
@@ -186,6 +203,7 @@ export function volumeSeries(
   }
 
   interface IntermediateBucket {
+    identityKey: string;
     startAt: number;
     challengeStake: bigint;
     squadDeposit: bigint;
@@ -194,10 +212,10 @@ export function volumeSeries(
     eventCount: number;
   }
 
-  const bucketMap = new Map<number, IntermediateBucket>();
-
-  let minBucketStart: number | null = null;
-  let maxBucketStart: number | null = null;
+  // Keyed by `${identityKey}:${bucketStart}`; each identity gets its own contiguous range.
+  const bucketMap = new Map<string, IntermediateBucket>();
+  const minByKey = new Map<string, number>();
+  const maxByKey = new Map<string, number>();
   let totalChallengeStakeBigInt = 0n;
   let totalSquadDepositBigInt = 0n;
 
@@ -239,19 +257,20 @@ export function volumeSeries(
 
     const bucketStart = floorToBucketUtc(Math.floor(at), bucketUnit);
 
-    if (minBucketStart === null || bucketStart < minBucketStart) {
-      minBucketStart = bucketStart;
-    }
-    if (maxBucketStart === null || bucketStart > maxBucketStart) {
-      maxBucketStart = bucketStart;
-    }
+    const identityKey = identityOf(event as DecodedEvent);
+    const compositeKey = `${identityKey}:${bucketStart}`;
+    const prevMin = minByKey.get(identityKey);
+    if (prevMin === undefined || bucketStart < prevMin) minByKey.set(identityKey, bucketStart);
+    const prevMax = maxByKey.get(identityKey);
+    if (prevMax === undefined || bucketStart > prevMax) maxByKey.set(identityKey, bucketStart);
 
     totalChallengeStakeBigInt += challengeStakeDelta;
     totalSquadDepositBigInt += squadDepositDelta;
 
-    let existing = bucketMap.get(bucketStart);
+    let existing = bucketMap.get(compositeKey);
     if (!existing) {
       existing = {
+        identityKey,
         startAt: bucketStart,
         challengeStake: 0n,
         squadDeposit: 0n,
@@ -259,7 +278,7 @@ export function volumeSeries(
         depositCount: 0,
         eventCount: 0,
       };
-      bucketMap.set(bucketStart, existing);
+      bucketMap.set(compositeKey, existing);
     }
 
     existing.challengeStake += challengeStakeDelta;
@@ -269,7 +288,7 @@ export function volumeSeries(
     existing.eventCount++;
   }
 
-  if (minBucketStart === null || maxBucketStart === null) {
+  if (minByKey.size === 0) {
     const emptyResult: VolumeSeriesResult = {
       buckets: [],
       totalChallengeStake: null,
@@ -281,43 +300,51 @@ export function volumeSeries(
     return emptyResult;
   }
 
-  // Generate contiguous buckets from minBucketStart to maxBucketStart (zero-filled, flagged empty)
+  // Generate contiguous buckets per identity between its earliest and latest event (zero-filled, flagged empty)
   const buckets: VolumeBucket[] = [];
 
-  for (let t = minBucketStart; t <= maxBucketStart; t += stepSeconds) {
-    const data = bucketMap.get(t);
-    const challengeStake = data ? data.challengeStake : 0n;
-    const squadDeposit = data ? data.squadDeposit : 0n;
-    const challengeCount = data ? data.challengeCount : 0;
-    const depositCount = data ? data.depositCount : 0;
-    const eventCount = data ? data.eventCount : 0;
+  for (const [identityKey, minStart] of minByKey) {
+    const maxStart = maxByKey.get(identityKey)!;
+    for (let t = minStart; t <= maxStart; t += stepSeconds) {
+      const data = bucketMap.get(`${identityKey}:${t}`);
+      const challengeStake = data ? data.challengeStake : 0n;
+      const squadDeposit = data ? data.squadDeposit : 0n;
+      const challengeCount = data ? data.challengeCount : 0;
+      const depositCount = data ? data.depositCount : 0;
+      const eventCount = data ? data.eventCount : 0;
 
-    const bucketObj: VolumeBucket = {
-      timestamp: new Date(t * 1000).toISOString(),
-      startAt: t,
-      challengeStakeTotal: challengeStake.toString(),
-      squadDepositTotal: squadDeposit.toString(),
-      challengeStake,
-      squadDeposit,
-      challengeCount,
-      depositCount,
-      eventCount,
-      empty: eventCount === 0,
-    };
+      const bucketObj: VolumeBucket = {
+        timestamp: new Date(t * 1000).toISOString(),
+        startAt: t,
+        identityKey,
+        challengeStakeTotal: challengeStake.toString(),
+        squadDepositTotal: squadDeposit.toString(),
+        challengeStake,
+        squadDeposit,
+        challengeCount,
+        depositCount,
+        eventCount,
+        empty: eventCount === 0,
+      };
 
-    Object.defineProperty(bucketObj, "challengeStakeUsdc", {
-      get: () => formatUsdc(challengeStake),
-      enumerable: false,
-      configurable: true,
-    });
-    Object.defineProperty(bucketObj, "squadDepositUsdc", {
-      get: () => formatUsdc(squadDeposit),
-      enumerable: false,
-      configurable: true,
-    });
+      Object.defineProperty(bucketObj, "challengeStakeUsdc", {
+        get: () => formatUsdc(challengeStake),
+        enumerable: false,
+        configurable: true,
+      });
+      Object.defineProperty(bucketObj, "squadDepositUsdc", {
+        get: () => formatUsdc(squadDeposit),
+        enumerable: false,
+        configurable: true,
+      });
 
-    buckets.push(bucketObj);
+      buckets.push(bucketObj);
+    }
   }
+  // Deterministic order: by identity, then ascending bucket time.
+  buckets.sort((x, y) =>
+    x.identityKey < y.identityKey ? -1 : x.identityKey > y.identityKey ? 1 : x.startAt - y.startAt,
+  );
 
   const result: VolumeSeriesResult = {
     buckets,

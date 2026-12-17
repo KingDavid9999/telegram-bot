@@ -179,7 +179,8 @@ export function buildAnalyticsSummary(
     usable.push(record as DecodedEvent);
   }
 
-  const volume = volumeSeries(usable, { bucket });
+  // The summary schema reports one combined time series, so all contracts share one identity.
+  const volume = volumeSeries(usable, { bucket, identity: () => "all" });
   const latency = resolutionLatency(usable);
 
   const buckets: AnalyticsVolumeBucket[] = volume.buckets.map((b) => ({
