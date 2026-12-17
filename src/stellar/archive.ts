@@ -1,4 +1,4 @@
-import { createHash, type Hash } from "node:crypto";
+import { createHash, randomUUID, type Hash } from "node:crypto";
 import { open, mkdir, readdir, readFile, rename, rm, unlink, chmod, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { scanJsonReplacer } from "./events.js";
@@ -8,13 +8,40 @@ import {
   DEFAULT_MAX_JSONL_LINE_BYTES,
   JsonlLineTooLongError,
   streamBoundedJsonlLines,
+  ARCHIVE_SCHEMA_FORMAT,
+  DEFAULT_ARCHIVE_SCHEMA_VERSION,
+  SUPPORTED_ARCHIVE_READER_VERSIONS,
+  SUPPORTED_ARCHIVE_WRITER_VERSIONS,
+  UnsupportedArchiveSchemaError,
+  getSupportedArchiveSchemaVersions,
+  negotiateArchiveSchemaVersion,
+  type ArchiveSchemaCapabilities,
+  type ArchiveSchemaErrorCode,
+  type SchemaNegotiationRequest,
 } from "./scan-jsonl.js";
 
 export {
   DEFAULT_JSONL_CHUNK_BYTES,
   DEFAULT_MAX_JSONL_LINE_BYTES,
   JsonlLineTooLongError,
+  ARCHIVE_SCHEMA_FORMAT,
+  DEFAULT_ARCHIVE_SCHEMA_VERSION,
+  SUPPORTED_ARCHIVE_READER_VERSIONS,
+  SUPPORTED_ARCHIVE_WRITER_VERSIONS,
+  UnsupportedArchiveSchemaError,
+  getSupportedArchiveSchemaVersions,
+  negotiateArchiveSchemaVersion,
+  type ArchiveSchemaCapabilities,
+  type ArchiveSchemaErrorCode,
+  type SchemaNegotiationRequest,
 };
+
+export const ARCHIVE_SCHEMA_FILENAME = "archive-schema.json" as const;
+
+export interface ArchiveSchemaFile {
+  format: typeof ARCHIVE_SCHEMA_FORMAT;
+  schemaVersion: number;
+}
 import { validateLedgerRange, type LedgerRange } from "./ledger-range.js";
 
 export { validateLedgerRange, type LedgerRange };
@@ -30,6 +57,7 @@ export interface EventArchiveOptions {
   maxFiles?: number;
   /** Optional network and contract metadata written as a header record in new archive files. */
   metadata?: ArchiveMetadata;
+  schemaVersion?: number;
 }
 
 export interface ReadArchiveOptions {
@@ -54,6 +82,8 @@ export interface EventArchive {
 export interface ReadArchiveOptions {
   /** Yield valid records before a malformed record instead of discarding them. Defaults to false. */
   retainCommitted?: boolean;
+  acceptedVersions?: readonly number[];
+  requireExplicitVersion?: boolean;
   /** Expected network metadata; rejects archives with contradictory network metadata. */
   expectedNetwork?: string;
   /** Expected contractId metadata; rejects archives with contradictory contractId metadata or events. */
@@ -94,6 +124,108 @@ function formatArchiveFilename(index: number, timestamp: number): string {
   return `events-${ts}-${idx}.jsonl`;
 }
 
+export interface InspectedArchiveSchema {
+  schemaVersion: number;
+  explicitVersionFound: boolean;
+}
+
+async function readArchiveSchema(
+  dir: string,
+  acceptedVersions?: readonly number[],
+): Promise<InspectedArchiveSchema> {
+  const filePath = path.join(dir, ARCHIVE_SCHEMA_FILENAME);
+  let raw: string;
+  try {
+    raw = await readFile(filePath, "utf8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+      return {
+        schemaVersion: negotiateArchiveSchemaVersion({
+          format: ARCHIVE_SCHEMA_FORMAT,
+          mode: "read",
+          requestedVersion: DEFAULT_ARCHIVE_SCHEMA_VERSION,
+          acceptedVersions,
+        }),
+        explicitVersionFound: false,
+      };
+    }
+    throw error;
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw) as unknown;
+  } catch {
+    throw new UnsupportedArchiveSchemaError({
+      code: "INVALID_SCHEMA_VERSION",
+      message: `Malformed JSON in ${ARCHIVE_SCHEMA_FILENAME}`,
+    });
+  }
+
+  if (
+    parsed === null ||
+    typeof parsed !== "object" ||
+    Array.isArray(parsed) ||
+    typeof (parsed as Record<string, unknown>).format !== "string"
+  ) {
+    throw new UnsupportedArchiveSchemaError({
+      code: "INCOMPATIBLE_SCHEMA_FORMAT",
+      message: `${ARCHIVE_SCHEMA_FILENAME} must contain a format and schemaVersion`,
+    });
+  }
+
+  const metadata = parsed as Record<string, unknown>;
+  if (metadata.schemaVersion === undefined) {
+    throw new UnsupportedArchiveSchemaError({
+      code: "INVALID_SCHEMA_VERSION",
+      message: `${ARCHIVE_SCHEMA_FILENAME} must declare a schemaVersion`,
+    });
+  }
+  const schemaVersion = negotiateArchiveSchemaVersion({
+    format: metadata.format as string,
+    mode: "read",
+    requestedVersion: metadata.schemaVersion,
+    acceptedVersions,
+  });
+  if (metadata.format !== ARCHIVE_SCHEMA_FORMAT) {
+    throw new UnsupportedArchiveSchemaError({
+      code: "INCOMPATIBLE_SCHEMA_FORMAT",
+      foundVersion: metadata.format,
+      message: `Incompatible archive schema format "${metadata.format}"`,
+    });
+  }
+  return { schemaVersion, explicitVersionFound: true };
+}
+
+async function writeArchiveSchema(dir: string, schemaVersion: number): Promise<void> {
+  await mkdir(dir, { recursive: true });
+  const targetPath = path.join(dir, ARCHIVE_SCHEMA_FILENAME);
+  const temporaryPath = `${targetPath}.${process.pid}.${randomUUID()}.tmp`;
+  const schema: ArchiveSchemaFile = {
+    format: ARCHIVE_SCHEMA_FORMAT,
+    schemaVersion,
+  };
+  await writeFile(temporaryPath, `${JSON.stringify(schema, null, 2)}\n`, {
+    encoding: "utf8",
+    mode: FILE_MODE,
+  });
+  try {
+    await chmod(temporaryPath, FILE_MODE);
+  } catch {
+    // chmod might not be fully supported on some OS/filesystems.
+  }
+  try {
+    await rename(temporaryPath, targetPath);
+  } catch (error) {
+    try {
+      await unlink(temporaryPath);
+    } catch (cleanupError) {
+      if ((cleanupError as NodeJS.ErrnoException).code !== "ENOENT") throw cleanupError;
+    }
+    throw error;
+  }
+}
+
 /**
  * Create an append-only event archive that writes the canonical JSONL export
  * format: UTF-8 encoded, one JSON record per line, delimited by LF (`\n`)
@@ -104,14 +236,37 @@ export function createEventArchive(options: EventArchiveOptions): EventArchive {
   const maxBytes = Math.max(1, options.maxBytes ?? DEFAULT_MAX_BYTES);
   const maxFiles = Math.max(1, options.maxFiles ?? DEFAULT_MAX_FILES);
   const hasMetadata = Boolean(metadata && (metadata.network !== undefined || metadata.contractId !== undefined));
+  const writerVersion = negotiateArchiveSchemaVersion({
+    format: ARCHIVE_SCHEMA_FORMAT,
+    mode: "write",
+    requestedVersion: options.schemaVersion,
+  });
 
   let currentHandle: any = null;
   let currentFilePath: string | null = null;
   let currentSize = 0;
   let fileIndex = 0;
   let closed = false;
+  let schemaVerified = false;
 
   let queue: Promise<void> = Promise.resolve();
+
+  async function ensureWriterSchema(): Promise<void> {
+    if (schemaVerified) return;
+    const existing = await readArchiveSchema(dir);
+    if (existing.explicitVersionFound && existing.schemaVersion !== writerVersion) {
+      throw new UnsupportedArchiveSchemaError({
+        code: "UNSUPPORTED_SCHEMA_VERSION",
+        foundVersion: existing.schemaVersion,
+        supportedVersions: SUPPORTED_ARCHIVE_WRITER_VERSIONS,
+        message: `Archive directory schema v${existing.schemaVersion} conflicts with writer v${writerVersion}`,
+      });
+    }
+    if (!existing.explicitVersionFound) {
+      await writeArchiveSchema(dir, writerVersion);
+    }
+    schemaVerified = true;
+  }
 
   async function rotateIfNeeded(additionalBytes: number): Promise<void> {
     if (currentHandle && currentSize + additionalBytes <= maxBytes) {
@@ -170,6 +325,7 @@ export function createEventArchive(options: EventArchiveOptions): EventArchive {
     if (closed) {
       throw new Error("Event archive is closed");
     }
+    await ensureWriterSchema();
     if (!events || events.length === 0) return;
 
     for (const event of events) {
@@ -200,12 +356,14 @@ export function createEventArchive(options: EventArchiveOptions): EventArchive {
 
   return {
     async append(events: readonly DecodedEvent[]): Promise<void> {
-      queue = queue.then(() => doAppend(events));
-      return queue;
+      const operation = queue.then(() => doAppend(events));
+      queue = operation.catch(() => {});
+      return operation;
     },
     async close(): Promise<void> {
-      queue = queue.then(() => doClose());
-      return queue;
+      const operation = queue.then(() => doClose());
+      queue = operation.catch(() => {});
+      return operation;
     },
   };
 }
@@ -462,6 +620,14 @@ export async function* readArchiveFile(
       throw new MalformedArchiveRecordError(filePath, lineNumber);
     }
     if (isMetadataRecord(parsed)) continue;
+    if (
+      parsed !== null &&
+      typeof parsed === "object" &&
+      (parsed as { type?: unknown }).type === "schema"
+    ) {
+      // Schema headers belong in archive-schema.json, never inside record files.
+      throw new MalformedArchiveRecordError(filePath, lineNumber);
+    }
     yield parsed as DecodedEvent;
   }
 }
@@ -555,6 +721,13 @@ export async function* readArchive(
   dir: string,
   options: ReadArchiveOptions = {},
 ): AsyncGenerator<DecodedEvent, void, unknown> {
+  const archiveSchema = await readArchiveSchema(dir, options.acceptedVersions);
+  if (options.requireExplicitVersion && !archiveSchema.explicitVersionFound) {
+    throw new UnsupportedArchiveSchemaError({
+      code: "MISSING_SCHEMA_VERSION",
+      message: `Archive "${dir}" does not declare an explicit schema version`,
+    });
+  }
   await validateArchiveMetadata(dir, options);
 
   const files = await listArchiveFiles(dir);
@@ -718,4 +891,11 @@ export async function verifyArchiveManifest(dir: string): Promise<VerifyArchiveM
     }
   }
   return { ok: true, recordCount: records.length };
+}
+
+export async function inspectArchiveSchema(
+  dir: string,
+  options: Pick<ReadArchiveOptions, "acceptedVersions"> = {},
+): Promise<InspectedArchiveSchema> {
+  return readArchiveSchema(dir, options.acceptedVersions);
 }
