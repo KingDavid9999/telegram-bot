@@ -735,7 +735,8 @@ test("recover persists a bounded checkpoint and resumes without reprocessing ack
 
       // Re-add ledger 101 to simulate an interruption before queue persistence
       // or a stale copy; resuming must skip already-acknowledged entries.
-      const queue = createDeadLetterQueue({ filePath, maxEntries: 50, maxAttempts: 10 });
+      // Seeded entries use a fixed 2023 clock; disable age expiry so this real-clock queue keeps them.
+      const queue = createDeadLetterQueue({ filePath, maxEntries: 50, maxAttempts: 10, maxAgeMs: null });
       await queue.load();
       await queue.enqueue({
         source: "market",
@@ -1080,4 +1081,48 @@ test("list, show, and purge --yes reject duplicate entry IDs and preserve the so
       assert.equal(await readFile(filePath, "utf8"), raw, "source file must remain untouched");
     }
   });
+});
+test("list --json exposes expired counter when maxAgeMs is configured", async () => {
+  const t0 = 1_700_000_000_000;
+  await withTempDlq(
+    async ({ filePath }) => {
+      const io = captureIo();
+      const { exitCode } = await runDlqCli({
+        argv: ["list", "--file", filePath, "--json"],
+        now: () => t0 + 120_000,
+        stdout: io.out,
+        stderr: io.err,
+      });
+      // Without DEAD_LETTER_MAX_AGE_MS set, offline list keeps all entries.
+      assert.equal(exitCode, 0);
+      const withoutLimit = JSON.parse(io.stdout.join("\n"));
+      assert.equal(withoutLimit.depth, 2);
+      assert.equal(withoutLimit.expired, 0);
+
+      // With DEAD_LETTER_MAX_AGE_MS=60000, the 2-minute-old entry expires while the 30s-old entry stays.
+      const prev = process.env.DEAD_LETTER_MAX_AGE_MS;
+      process.env.DEAD_LETTER_MAX_AGE_MS = "60000";
+      try {
+        const io2 = captureIo();
+        const res2 = await runDlqCli({
+          argv: ["list", "--file", filePath, "--json"],
+          now: () => t0 + 120_000,
+          stdout: io2.out,
+          stderr: io2.err,
+        });
+        assert.equal(res2.exitCode, 0);
+        const withLimit = JSON.parse(io2.stdout.join("\n"));
+        assert.equal(withLimit.depth, 1);
+        assert.equal(withLimit.expired, 1);
+        assert.equal(withLimit.entries[0].ledger, 20);
+      } finally {
+        if (prev === undefined) delete process.env.DEAD_LETTER_MAX_AGE_MS;
+        else process.env.DEAD_LETTER_MAX_AGE_MS = prev;
+      }
+    },
+    [
+      { ledger: 10, at: t0 },
+      { ledger: 20, at: t0 + 90_000 },
+    ],
+  );
 });
