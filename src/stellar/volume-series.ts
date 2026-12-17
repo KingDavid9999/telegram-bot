@@ -13,9 +13,50 @@
  * - Deterministic ordering ascending by bucket timestamp.
  */
 
+import { mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
+import path from "node:path";
+import { DEFAULT_DEDUP_WINDOW, EventDedupWindow, eventKey, type DedupableEvent } from "../dedup.js";
 import { formatUsdc, type DecodedEvent } from "./decode.js";
 
 export type VolumeBucketUnit = "hour" | "day";
+
+export const VOLUME_SERIES_CHECKPOINT_FORMAT = "mimir-volume-series-checkpoint-v1";
+export const VOLUME_SERIES_CHECKPOINT_VERSION = 1;
+
+export interface VolumeBucketCheckpointState {
+  /** Aggregate identity this bucket belongs to (absent in older checkpoints). */
+  identityKey?: string;
+  startAt: number;
+  challengeStake: string;
+  squadDeposit: string;
+  challengeCount: number;
+  depositCount: number;
+  eventCount: number;
+}
+
+/**
+ * Versioned, bounded checkpoint state for volume series reducers.
+ *
+ * Persists intermediate bucket sums and a bounded deduplication window of recent
+ * event identifiers to prevent double-counting when resuming across overlapping
+ * pagination boundaries (e.g. inclusive Soroban `getEvents` cursors).
+ */
+export interface VolumeSeriesCheckpoint {
+  format: "mimir-volume-series-checkpoint-v1";
+  version: 1;
+  bucket: VolumeBucketUnit;
+  updatedAt: string;
+  processedEvents: number;
+  skippedWithoutAt: number;
+  totalChallengeStake: string;
+  totalSquadDeposit: string;
+  minBucketStart: number | null;
+  maxBucketStart: number | null;
+  buckets: VolumeBucketCheckpointState[];
+  recentEventIds: string[];
+  lastProcessedEventId?: string | null;
+  dedupCapacity: number;
+}
 
 export interface VolumeSeriesOptions {
   bucket: VolumeBucketUnit;
@@ -27,6 +68,16 @@ export interface VolumeSeriesOptions {
    * `(e) => \`${network}:${e.contractId}:${e.source}\``.
    */
   identity?: (event: DecodedEvent) => string;
+  /** Optional versioned checkpoint to resume from. */
+  checkpoint?: VolumeSeriesCheckpoint | null;
+  /** Deduplication window capacity for dropping overlapping events across scan pages (default: 256). */
+  dedupCapacity?: number;
+  /** Whether to drop duplicate event IDs within and across batches. Defaults to true when resuming from a checkpoint. */
+  dedup?: boolean;
+  /** Maximum number of buckets to retain in reducer state (bounded state). */
+  maxBuckets?: number;
+  /** Whether to include the checkpoint and resumedDuplicates in the returned VolumeSeriesResult. */
+  includeCheckpoint?: boolean;
 }
 
 /**
@@ -86,6 +137,10 @@ export interface VolumeSeriesResult {
   totalChallengeStakeUsdc?: string;
   /** Total squad deposit formatted as 7-decimal USDC string. */
   totalSquadDepositUsdc?: string;
+  /** Optional versioned bounded checkpoint state representing this series, resumable for future pages. */
+  checkpoint?: VolumeSeriesCheckpoint;
+  /** Events skipped because they were already accounted for in a resumed checkpoint or earlier page. */
+  resumedDuplicates?: number;
 }
 
 export interface ExportedVolumeBucket extends VolumeBucket {
@@ -118,6 +173,13 @@ export interface ExportedVolumeSeriesResult {
 
 const SECONDS_PER_HOUR = 3600;
 const SECONDS_PER_DAY = 86400;
+
+export class VolumeSeriesCheckpointError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "VolumeSeriesCheckpointError";
+  }
+}
 
 /**
  * Floor unix timestamp in seconds to the start of the UTC bucket.
@@ -160,80 +222,292 @@ export function toIntegerAmount(val: unknown): bigint {
   return 0n;
 }
 
-/**
- * Produce time-bucketed volume series for stakes and deposits.
- *
- * Empty buckets between earliest and latest events are zero-filled but marked
- * `empty: true`. Totals are `null` when there are no valid observations, so an
- * absent series is never reported as a misleading zero. Events without a valid
- * `at` timestamp are skipped and counted in `skippedWithoutAt`.
- * Accumulates volume strictly using integer atomic USDC amounts (bigint).
- */
 function defaultIdentity(event: DecodedEvent): string {
   const contract = typeof event.contractId === "string" ? event.contractId : "";
   const source = typeof event.source === "string" ? event.source : "";
   return `${contract}:${source}`;
 }
 
-export function volumeSeries(
-  events: readonly DecodedEvent[] | null | undefined,
-  options: VolumeSeriesOptions,
-): VolumeSeriesResult {
-  const bucketUnit = options?.bucket;
-  if (bucketUnit !== "hour" && bucketUnit !== "day") {
-    throw new Error(`Invalid bucket unit: expected "hour" or "day", got ${String(bucketUnit)}`);
+export function serializeVolumeSeriesCheckpoint(checkpoint: VolumeSeriesCheckpoint): string {
+  return `${JSON.stringify(checkpoint, null, 2)}\n`;
+}
+
+export function deserializeVolumeSeriesCheckpoint(json: string): VolumeSeriesCheckpoint {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(json);
+  } catch (err) {
+    throw new VolumeSeriesCheckpointError(
+      `Malformed JSON in volume series checkpoint: ${err instanceof Error ? err.message : String(err)}`,
+    );
   }
 
-  const stepSeconds = bucketUnit === "hour" ? SECONDS_PER_HOUR : SECONDS_PER_DAY;
-  const identityOf = options.identity ?? defaultIdentity;
-
-  let skippedWithoutAt = 0;
-  let processedEvents = 0;
-
-  if (!events || !Array.isArray(events)) {
-    const emptyResult: VolumeSeriesResult = {
-      buckets: [],
-      totalChallengeStake: null,
-      totalSquadDeposit: null,
-      skippedWithoutAt: 0,
-      processedEvents: 0,
-    };
-    attachSeriesMetadata(emptyResult, 0n, 0n);
-    return emptyResult;
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new VolumeSeriesCheckpointError("Volume series checkpoint must be a JSON object");
   }
 
-  interface IntermediateBucket {
-    identityKey: string;
-    startAt: number;
-    challengeStake: bigint;
-    squadDeposit: bigint;
-    challengeCount: number;
-    depositCount: number;
-    eventCount: number;
+  const cp = parsed as Partial<VolumeSeriesCheckpoint>;
+  if (cp.format !== VOLUME_SERIES_CHECKPOINT_FORMAT || cp.version !== VOLUME_SERIES_CHECKPOINT_VERSION) {
+    throw new VolumeSeriesCheckpointError(
+      `Incompatible volume series checkpoint format or version (expected ${VOLUME_SERIES_CHECKPOINT_FORMAT} v${VOLUME_SERIES_CHECKPOINT_VERSION}, got format=${String(cp.format)} version=${String(cp.version)})`,
+    );
   }
 
+  if (cp.bucket !== "hour" && cp.bucket !== "day") {
+    throw new VolumeSeriesCheckpointError(`Invalid bucket unit in checkpoint: ${String(cp.bucket)}`);
+  }
+
+  if (!Array.isArray(cp.buckets)) {
+    throw new VolumeSeriesCheckpointError("Checkpoint buckets must be an array");
+  }
+
+  return {
+    format: VOLUME_SERIES_CHECKPOINT_FORMAT,
+    version: VOLUME_SERIES_CHECKPOINT_VERSION,
+    bucket: cp.bucket,
+    updatedAt: typeof cp.updatedAt === "string" ? cp.updatedAt : new Date().toISOString(),
+    processedEvents: typeof cp.processedEvents === "number" ? Math.max(0, cp.processedEvents) : 0,
+    skippedWithoutAt: typeof cp.skippedWithoutAt === "number" ? Math.max(0, cp.skippedWithoutAt) : 0,
+    totalChallengeStake: typeof cp.totalChallengeStake === "string" ? cp.totalChallengeStake : "0",
+    totalSquadDeposit: typeof cp.totalSquadDeposit === "string" ? cp.totalSquadDeposit : "0",
+    minBucketStart: typeof cp.minBucketStart === "number" ? cp.minBucketStart : null,
+    maxBucketStart: typeof cp.maxBucketStart === "number" ? cp.maxBucketStart : null,
+    buckets: cp.buckets.map((b) => ({
+      ...(typeof b.identityKey === "string" ? { identityKey: b.identityKey } : {}),
+      startAt: Number(b.startAt),
+      challengeStake: String(b.challengeStake ?? "0"),
+      squadDeposit: String(b.squadDeposit ?? "0"),
+      challengeCount: Number(b.challengeCount ?? 0),
+      depositCount: Number(b.depositCount ?? 0),
+      eventCount: Number(b.eventCount ?? 0),
+    })),
+    recentEventIds: Array.isArray(cp.recentEventIds)
+      ? cp.recentEventIds.filter((id): id is string => typeof id === "string")
+      : [],
+    lastProcessedEventId: typeof cp.lastProcessedEventId === "string" ? cp.lastProcessedEventId : null,
+    dedupCapacity: typeof cp.dedupCapacity === "number" ? cp.dedupCapacity : DEFAULT_DEDUP_WINDOW,
+  };
+}
+
+export async function saveVolumeSeriesCheckpoint(
+  filePath: string,
+  checkpoint: VolumeSeriesCheckpoint,
+): Promise<void> {
+  const dir = path.dirname(filePath);
+  await mkdir(dir, { recursive: true });
+  const tmp = `${filePath}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2)}.tmp`;
+  try {
+    await writeFile(tmp, serializeVolumeSeriesCheckpoint(checkpoint), "utf8");
+    await rename(tmp, filePath);
+  } catch (err) {
+    try {
+      await unlink(tmp);
+    } catch {}
+    throw err;
+  }
+}
+
+export async function loadVolumeSeriesCheckpoint(
+  filePath: string,
+): Promise<VolumeSeriesCheckpoint | null> {
+  let content: string;
+  try {
+    content = await readFile(filePath, "utf8");
+  } catch (err: unknown) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") {
+      return null;
+    }
+    throw new VolumeSeriesCheckpointError(
+      `Cannot read volume series checkpoint file "${filePath}": ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+
+  try {
+    return deserializeVolumeSeriesCheckpoint(content);
+  } catch (err) {
+    if (err instanceof VolumeSeriesCheckpointError) {
+      throw new VolumeSeriesCheckpointError(`In checkpoint file "${filePath}": ${err.message}`);
+    }
+    throw err;
+  }
+}
+
+interface IntermediateBucket {
+  identityKey: string;
+  startAt: number;
+  challengeStake: bigint;
+  squadDeposit: bigint;
+  challengeCount: number;
+  depositCount: number;
+  eventCount: number;
+}
+
+/**
+ * Incremental, checkpointable reducer for time-bucketed volume series.
+ *
+ * Supports page-by-page feeding during long-running scans with a bounded
+ * deduplication window so overlapping replay pages do not double-count events.
+ * Buckets stay keyed per aggregate identity (default `${contractId}:${source}`).
+ */
+export class VolumeSeriesReducer {
+  readonly bucketUnit: VolumeBucketUnit;
+  readonly dedupCapacity: number;
+  private readonly maxBuckets?: number;
+  private readonly identityOf: (event: DecodedEvent) => string;
+  private readonly dedup: EventDedupWindow;
+  private readonly checkpointDedup = new Set<string>();
+  private readonly isResuming: boolean;
+  private readonly enableDedup: boolean;
   // Keyed by `${identityKey}:${bucketStart}`; each identity gets its own contiguous range.
-  const bucketMap = new Map<string, IntermediateBucket>();
-  const minByKey = new Map<string, number>();
-  const maxByKey = new Map<string, number>();
-  let totalChallengeStakeBigInt = 0n;
-  let totalSquadDepositBigInt = 0n;
+  private bucketMap = new Map<string, IntermediateBucket>();
+  private minByKey = new Map<string, number>();
+  private maxByKey = new Map<string, number>();
+  private totalChallengeStakeBigInt = 0n;
+  private totalSquadDepositBigInt = 0n;
+  private skippedWithoutAt = 0;
+  private processedEvents = 0;
+  private resumedDuplicates = 0;
+  private lastProcessedEventId: string | null = null;
+  private readonly hadInitialCheckpoint: boolean;
 
-  for (const event of events) {
-    if (!event || typeof event !== "object") {
-      continue;
+  constructor(options: VolumeSeriesOptions) {
+    const bucketUnit = options?.bucket;
+    if (bucketUnit !== "hour" && bucketUnit !== "day") {
+      throw new Error(`Invalid bucket unit: expected "hour" or "day", got ${String(bucketUnit)}`);
+    }
+    this.bucketUnit = bucketUnit;
+    this.identityOf = options.identity ?? defaultIdentity;
+    this.dedupCapacity = options?.dedupCapacity ?? DEFAULT_DEDUP_WINDOW;
+    this.dedup = new EventDedupWindow(this.dedupCapacity);
+    this.maxBuckets = options?.maxBuckets;
+    this.hadInitialCheckpoint = Boolean(options?.checkpoint);
+    this.isResuming = Boolean(options?.checkpoint);
+    this.enableDedup = options?.dedup ?? this.isResuming;
+
+    if (options?.checkpoint) {
+      this.restoreCheckpoint(options.checkpoint);
+    }
+  }
+
+  private restoreCheckpoint(cp: VolumeSeriesCheckpoint): void {
+    if (cp.format !== VOLUME_SERIES_CHECKPOINT_FORMAT || cp.version !== VOLUME_SERIES_CHECKPOINT_VERSION) {
+      throw new VolumeSeriesCheckpointError(
+        `Incompatible volume series checkpoint format or version (expected ${VOLUME_SERIES_CHECKPOINT_FORMAT} v${VOLUME_SERIES_CHECKPOINT_VERSION})`,
+      );
+    }
+    if (cp.bucket !== this.bucketUnit) {
+      throw new VolumeSeriesCheckpointError(
+        `Cannot resume volume series checkpoint: bucket unit mismatch (checkpoint has "${cp.bucket}", options specified "${this.bucketUnit}")`,
+      );
     }
 
-    // Events without valid at are skipped and counted
+    try {
+      this.totalChallengeStakeBigInt = BigInt(cp.totalChallengeStake);
+    } catch {
+      this.totalChallengeStakeBigInt = 0n;
+    }
+    try {
+      this.totalSquadDepositBigInt = BigInt(cp.totalSquadDeposit);
+    } catch {
+      this.totalSquadDepositBigInt = 0n;
+    }
+    this.skippedWithoutAt = cp.skippedWithoutAt;
+    this.processedEvents = cp.processedEvents;
+    this.lastProcessedEventId = cp.lastProcessedEventId ?? null;
+
+    for (const b of cp.buckets) {
+      const identityKey = typeof b.identityKey === "string" ? b.identityKey : "";
+      try {
+        this.bucketMap.set(`${identityKey}:${b.startAt}`, {
+          identityKey,
+          startAt: b.startAt,
+          challengeStake: BigInt(b.challengeStake),
+          squadDeposit: BigInt(b.squadDeposit),
+          challengeCount: b.challengeCount,
+          depositCount: b.depositCount,
+          eventCount: b.eventCount,
+        });
+      } catch {
+        // Skip malformed individual bucket if bigint parse fails
+      }
+    }
+    // Per-identity ranges are derived from the retained buckets (oldest evicted first).
+    this.recomputeRanges();
+
+    if (Array.isArray(cp.recentEventIds)) {
+      for (const id of cp.recentEventIds) {
+        if (typeof id === "string" && id !== "") {
+          this.dedup.add(id);
+          this.checkpointDedup.add(id);
+        }
+      }
+    }
+  }
+
+  private recomputeRanges(): void {
+    this.minByKey.clear();
+    this.maxByKey.clear();
+    for (const b of this.bucketMap.values()) {
+      const prevMin = this.minByKey.get(b.identityKey);
+      if (prevMin === undefined || b.startAt < prevMin) this.minByKey.set(b.identityKey, b.startAt);
+      const prevMax = this.maxByKey.get(b.identityKey);
+      if (prevMax === undefined || b.startAt > prevMax) this.maxByKey.set(b.identityKey, b.startAt);
+    }
+  }
+
+  get stats(): { processedEvents: number; skippedWithoutAt: number; resumedDuplicates: number } {
+    return {
+      processedEvents: this.processedEvents,
+      skippedWithoutAt: this.skippedWithoutAt,
+      resumedDuplicates: this.resumedDuplicates,
+    };
+  }
+
+  /**
+   * Ingest a single decoded event.
+   *
+   * Returns true if processed as a new event, false if dropped as a duplicate
+   * or skipped due to invalid structure.
+   */
+  addEvent(event: DecodedEvent): boolean {
+    if (!event || typeof event !== "object") {
+      return false;
+    }
+
+    const key = eventKey(event as DedupableEvent);
+    if (key !== null) {
+      if (
+        this.isResuming &&
+        (this.checkpointDedup.has(key) ||
+          (this.lastProcessedEventId !== null && key === this.lastProcessedEventId))
+      ) {
+        this.resumedDuplicates++;
+        return false;
+      }
+      if (this.enableDedup && this.dedup.has(key)) {
+        this.resumedDuplicates++;
+        return false;
+      }
+    }
+
+    const markSeen = (): void => {
+      if (key !== null) {
+        this.dedup.add(key);
+        this.lastProcessedEventId = key;
+      }
+    };
+
     const at = (event as { at?: unknown }).at;
     if (typeof at !== "number" || !Number.isFinite(at) || at < 0) {
-      skippedWithoutAt++;
-      continue;
+      this.skippedWithoutAt++;
+      markSeen();
+      return false;
     }
 
     const payload = (event as { payload?: unknown }).payload;
     if (!payload || typeof payload !== "object") {
-      continue;
+      markSeen();
+      return false;
     }
 
     const payloadName = (payload as { name?: unknown }).name;
@@ -244,30 +518,28 @@ export function volumeSeries(
     let isDeposit = false;
 
     if (payloadName === "claim_challenged") {
-      const stake = (payload as { stake?: unknown }).stake;
-      challengeStakeDelta = toIntegerAmount(stake);
+      challengeStakeDelta = toIntegerAmount((payload as { stake?: unknown }).stake);
       isChallenge = true;
     } else if (payloadName === "deposited") {
-      const amount = (payload as { amount?: unknown }).amount;
-      squadDepositDelta = toIntegerAmount(amount);
+      squadDepositDelta = toIntegerAmount((payload as { amount?: unknown }).amount);
       isDeposit = true;
     }
 
-    processedEvents++;
+    this.processedEvents++;
+    markSeen();
 
-    const bucketStart = floorToBucketUtc(Math.floor(at), bucketUnit);
-
-    const identityKey = identityOf(event as DecodedEvent);
+    const bucketStart = floorToBucketUtc(Math.floor(at), this.bucketUnit);
+    const identityKey = this.identityOf(event);
     const compositeKey = `${identityKey}:${bucketStart}`;
-    const prevMin = minByKey.get(identityKey);
-    if (prevMin === undefined || bucketStart < prevMin) minByKey.set(identityKey, bucketStart);
-    const prevMax = maxByKey.get(identityKey);
-    if (prevMax === undefined || bucketStart > prevMax) maxByKey.set(identityKey, bucketStart);
+    const prevMin = this.minByKey.get(identityKey);
+    if (prevMin === undefined || bucketStart < prevMin) this.minByKey.set(identityKey, bucketStart);
+    const prevMax = this.maxByKey.get(identityKey);
+    if (prevMax === undefined || bucketStart > prevMax) this.maxByKey.set(identityKey, bucketStart);
 
-    totalChallengeStakeBigInt += challengeStakeDelta;
-    totalSquadDepositBigInt += squadDepositDelta;
+    this.totalChallengeStakeBigInt += challengeStakeDelta;
+    this.totalSquadDepositBigInt += squadDepositDelta;
 
-    let existing = bucketMap.get(compositeKey);
+    let existing = this.bucketMap.get(compositeKey);
     if (!existing) {
       existing = {
         identityKey,
@@ -278,7 +550,7 @@ export function volumeSeries(
         depositCount: 0,
         eventCount: 0,
       };
-      bucketMap.set(compositeKey, existing);
+      this.bucketMap.set(compositeKey, existing);
     }
 
     existing.challengeStake += challengeStakeDelta;
@@ -286,76 +558,182 @@ export function volumeSeries(
     if (isChallenge) existing.challengeCount++;
     if (isDeposit) existing.depositCount++;
     existing.eventCount++;
-  }
 
-  if (minByKey.size === 0) {
-    const emptyResult: VolumeSeriesResult = {
-      buckets: [],
-      totalChallengeStake: null,
-      totalSquadDeposit: null,
-      skippedWithoutAt,
-      processedEvents,
-    };
-    attachSeriesMetadata(emptyResult, 0n, 0n);
-    return emptyResult;
-  }
-
-  // Generate contiguous buckets per identity between its earliest and latest event (zero-filled, flagged empty)
-  const buckets: VolumeBucket[] = [];
-
-  for (const [identityKey, minStart] of minByKey) {
-    const maxStart = maxByKey.get(identityKey)!;
-    for (let t = minStart; t <= maxStart; t += stepSeconds) {
-      const data = bucketMap.get(`${identityKey}:${t}`);
-      const challengeStake = data ? data.challengeStake : 0n;
-      const squadDeposit = data ? data.squadDeposit : 0n;
-      const challengeCount = data ? data.challengeCount : 0;
-      const depositCount = data ? data.depositCount : 0;
-      const eventCount = data ? data.eventCount : 0;
-
-      const bucketObj: VolumeBucket = {
-        timestamp: new Date(t * 1000).toISOString(),
-        startAt: t,
-        identityKey,
-        challengeStakeTotal: challengeStake.toString(),
-        squadDepositTotal: squadDeposit.toString(),
-        challengeStake,
-        squadDeposit,
-        challengeCount,
-        depositCount,
-        eventCount,
-        empty: eventCount === 0,
-      };
-
-      Object.defineProperty(bucketObj, "challengeStakeUsdc", {
-        get: () => formatUsdc(challengeStake),
-        enumerable: false,
-        configurable: true,
-      });
-      Object.defineProperty(bucketObj, "squadDepositUsdc", {
-        get: () => formatUsdc(squadDeposit),
-        enumerable: false,
-        configurable: true,
-      });
-
-      buckets.push(bucketObj);
+    if (this.maxBuckets !== undefined && this.bucketMap.size > this.maxBuckets) {
+      // Bounded state: evict the oldest buckets (by start time) across identities.
+      const sorted = Array.from(this.bucketMap.entries()).sort((a, b) => a[1].startAt - b[1].startAt);
+      for (const [k] of sorted.slice(0, this.bucketMap.size - this.maxBuckets)) {
+        this.bucketMap.delete(k);
+      }
+      this.recomputeRanges();
     }
+
+    return true;
   }
-  // Deterministic order: by identity, then ascending bucket time.
-  buckets.sort((x, y) =>
-    x.identityKey < y.identityKey ? -1 : x.identityKey > y.identityKey ? 1 : x.startAt - y.startAt,
-  );
 
-  const result: VolumeSeriesResult = {
-    buckets,
-    totalChallengeStake: totalChallengeStakeBigInt.toString(),
-    totalSquadDeposit: totalSquadDepositBigInt.toString(),
-    skippedWithoutAt,
-    processedEvents,
-  };
+  addEvents(events: readonly DecodedEvent[] | null | undefined): {
+    processed: number;
+    duplicates: number;
+    skippedWithoutAt: number;
+  } {
+    if (!events || !Array.isArray(events)) {
+      return { processed: 0, duplicates: 0, skippedWithoutAt: 0 };
+    }
+    const prevProcessed = this.processedEvents;
+    const prevDuplicates = this.resumedDuplicates;
+    const prevSkipped = this.skippedWithoutAt;
 
-  attachSeriesMetadata(result, totalChallengeStakeBigInt, totalSquadDepositBigInt);
-  return result;
+    for (const ev of events) {
+      this.addEvent(ev);
+    }
+
+    return {
+      processed: this.processedEvents - prevProcessed,
+      duplicates: this.resumedDuplicates - prevDuplicates,
+      skippedWithoutAt: this.skippedWithoutAt - prevSkipped,
+    };
+  }
+
+  toCheckpoint(): VolumeSeriesCheckpoint {
+    const retained = Array.from(this.bucketMap.values()).sort((a, b) =>
+      a.startAt - b.startAt ||
+      (a.identityKey < b.identityKey ? -1 : a.identityKey > b.identityKey ? 1 : 0),
+    );
+    const buckets: VolumeBucketCheckpointState[] = retained.map((b) => ({
+      identityKey: b.identityKey,
+      startAt: b.startAt,
+      challengeStake: b.challengeStake.toString(),
+      squadDeposit: b.squadDeposit.toString(),
+      challengeCount: b.challengeCount,
+      depositCount: b.depositCount,
+      eventCount: b.eventCount,
+    }));
+
+    return {
+      format: VOLUME_SERIES_CHECKPOINT_FORMAT,
+      version: VOLUME_SERIES_CHECKPOINT_VERSION,
+      bucket: this.bucketUnit,
+      updatedAt: new Date().toISOString(),
+      processedEvents: this.processedEvents,
+      skippedWithoutAt: this.skippedWithoutAt,
+      totalChallengeStake: this.totalChallengeStakeBigInt.toString(),
+      totalSquadDeposit: this.totalSquadDepositBigInt.toString(),
+      minBucketStart: retained.length > 0 ? retained[0]!.startAt : null,
+      maxBucketStart: retained.length > 0 ? retained[retained.length - 1]!.startAt : null,
+      buckets,
+      recentEventIds: this.dedup.toJSON(),
+      lastProcessedEventId: this.lastProcessedEventId,
+      dedupCapacity: this.dedupCapacity,
+    };
+  }
+
+  toResult(options?: { includeCheckpoint?: boolean }): VolumeSeriesResult {
+    const stepSeconds = this.bucketUnit === "hour" ? SECONDS_PER_HOUR : SECONDS_PER_DAY;
+    const buckets: VolumeBucket[] = [];
+
+    // Contiguous buckets per identity between its earliest and latest event (zero-filled, flagged empty)
+    for (const [identityKey, minStart] of this.minByKey) {
+      const maxStart = this.maxByKey.get(identityKey)!;
+      for (let t = minStart; t <= maxStart; t += stepSeconds) {
+        const data = this.bucketMap.get(`${identityKey}:${t}`);
+        const challengeStake = data ? data.challengeStake : 0n;
+        const squadDeposit = data ? data.squadDeposit : 0n;
+        const challengeCount = data ? data.challengeCount : 0;
+        const depositCount = data ? data.depositCount : 0;
+        const eventCount = data ? data.eventCount : 0;
+
+        const bucketObj: VolumeBucket = {
+          timestamp: new Date(t * 1000).toISOString(),
+          startAt: t,
+          identityKey,
+          challengeStakeTotal: challengeStake.toString(),
+          squadDepositTotal: squadDeposit.toString(),
+          challengeStake,
+          squadDeposit,
+          challengeCount,
+          depositCount,
+          eventCount,
+          empty: eventCount === 0,
+        };
+
+        Object.defineProperty(bucketObj, "challengeStakeUsdc", {
+          get: () => formatUsdc(challengeStake),
+          enumerable: false,
+          configurable: true,
+        });
+        Object.defineProperty(bucketObj, "squadDepositUsdc", {
+          get: () => formatUsdc(squadDeposit),
+          enumerable: false,
+          configurable: true,
+        });
+
+        buckets.push(bucketObj);
+      }
+    }
+    // Deterministic order: by identity, then ascending bucket time.
+    buckets.sort((x, y) =>
+      x.identityKey < y.identityKey ? -1 : x.identityKey > y.identityKey ? 1 : x.startAt - y.startAt,
+    );
+
+    // Totals are null when there are no valid observations, so an absent series is never a misleading zero.
+    const observed = this.minByKey.size > 0;
+    const result: VolumeSeriesResult = {
+      buckets,
+      totalChallengeStake: observed ? this.totalChallengeStakeBigInt.toString() : null,
+      totalSquadDeposit: observed ? this.totalSquadDepositBigInt.toString() : null,
+      skippedWithoutAt: this.skippedWithoutAt,
+      processedEvents: this.processedEvents,
+    };
+
+    if (options?.includeCheckpoint || this.hadInitialCheckpoint) {
+      result.checkpoint = this.toCheckpoint();
+      result.resumedDuplicates = this.resumedDuplicates;
+    }
+
+    attachSeriesMetadata(
+      result,
+      observed ? this.totalChallengeStakeBigInt : 0n,
+      observed ? this.totalSquadDepositBigInt : 0n,
+    );
+    return result;
+  }
+
+  static fromCheckpoint(
+    checkpoint: VolumeSeriesCheckpoint,
+    options?: Partial<VolumeSeriesOptions>,
+  ): VolumeSeriesReducer {
+    return new VolumeSeriesReducer({
+      bucket: options?.bucket ?? checkpoint.bucket,
+      checkpoint,
+      dedupCapacity: options?.dedupCapacity ?? checkpoint.dedupCapacity,
+      maxBuckets: options?.maxBuckets,
+      includeCheckpoint: options?.includeCheckpoint,
+      ...(options?.identity ? { identity: options.identity } : {}),
+    });
+  }
+}
+
+/**
+ * Produce time-bucketed volume series for stakes and deposits.
+ *
+ * Empty buckets between earliest and latest events are zero-filled but marked
+ * `empty: true`. Totals are `null` when there are no valid observations, so an
+ * absent series is never reported as a misleading zero. Events without a valid
+ * `at` timestamp are skipped and counted in `skippedWithoutAt`.
+ * Accumulates volume strictly using integer atomic USDC amounts (bigint).
+ *
+ * If a `checkpoint` is passed via `options`, reduces incrementally starting from the
+ * checkpoint state and drops overlapping replay events seen in `recentEventIds`.
+ */
+export function volumeSeries(
+  events: readonly DecodedEvent[] | null | undefined,
+  options: VolumeSeriesOptions,
+): VolumeSeriesResult {
+  const reducer = new VolumeSeriesReducer(options);
+  if (events && Array.isArray(events)) {
+    reducer.addEvents(events);
+  }
+  return reducer.toResult({ includeCheckpoint: options?.includeCheckpoint });
 }
 
 /**

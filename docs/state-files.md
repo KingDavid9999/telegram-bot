@@ -16,6 +16,7 @@ Operational reference describing all on-disk state files maintained by the Mimir
 | **Instance Lock File** | `INSTANCE_LOCK_FILE` | `./data/poller.lock` | `src/instanceLock.ts` | Exclusive file creation (`O_EXCL` / `wx` flag via `open`) | Poller will re-acquire lock on next startup if no other instance holds it. During runtime, removal removes concurrency protection against double instances. | Stale or unparseable lock payload (non-JSON, bad schema, or dead PID) is warned and automatically unlinked by next acquiring instance. |
 | **Digest Delivery Journal** | `DIGEST_DELIVERY_FILE` | `./data/digest-delivery.jsonl` | `src/notifications/schedule.ts` | Append with fsync (`open` with `"a"` and `handle.sync()`), atomic compaction | Treated as empty delivery journal on startup. Incomplete multi-page digests start fresh without prior recovery checkpoints. | Malformed or torn lines are safely skipped on read; valid recovery records are retained. |
 | **Send Journal File** | `SEND_JOURNAL_FILE` | `./data/send-journal.jsonl` | `src/notifications/send-journal.ts` | Append (`open(..., "a")` + `fsync`) and bounded atomic compaction (`${SEND_JOURNAL_FILE}.tmp` -> rename) | Treated as empty on boot; no crash-recovery `maybeSent` intents are loaded. | Malformed JSONL lines are skipped rather than failing startup. |
+| **Aggregate Scan Checkpoint** | N/A (caller specified) | `./data/aggregate-checkpoint.json` | `src/stellar/aggregate-checkpoint.ts` | Atomic (write temporary file `${filePath}.tmp` then rename) | Treated as fresh scan: scan reducer starts without prior aggregates or deduplication window. | Rejected with `AggregateScanCheckpointError` on load. Callers can quarantine or re-run scan. |
 
 ---
 
@@ -104,3 +105,10 @@ Operational reference describing all on-disk state files maintained by the Mimir
 - **Default Path**: `./data/send-journal.jsonl` (configured via `DEFAULTS.sendJournalFile` in [`src/config.ts`](../src/config.ts); empty disables)
 - **Write Pattern**: Append-only JSONL with `fsync` per entry (`intent`, `done`, `error`), compacted atomically when exceeding `DEFAULT_SEND_JOURNAL_MAX_ENTRIES` (`1000`) or `DEFAULT_SEND_JOURNAL_MAX_BYTES` (`1000000`).
 - **Error Sanitization**: Failed sends recorded via `recordError` sanitize Telegram/transport errors with `sanitizeTelegramError` (`src/notifications/notifier.ts`), retaining stable `errorCode` values for operator triage while redacting credentials/tokens and clamping `errorDescription` to `DEFAULT_MAX_LEN` (`240`) characters.
+### 8. Aggregate Scan Checkpoint File
+- **Writer Module**: [`src/stellar/aggregate-checkpoint.ts`](../src/stellar/aggregate-checkpoint.ts) (`saveAggregateScanCheckpoint`, `saveVolumeSeriesCheckpoint`, `saveResolutionLatencyCheckpoint`)
+- **Default Path**: Optional operator / caller specified path (e.g. `./data/aggregate-checkpoint.json`).
+- **Write Pattern**: Atomic write-then-rename (`${filePath}.tmp` -> `${filePath}`) on completed scan page boundaries.
+- **Recovery Role**: Persists versioned, bounded reducer state (running volume sums, pending claim creations/resolutions, and a bounded recent event ID dedup window) to allow long-running chain scans to pause and resume without double-counting overlapping replay pages.
+- **Deleted**: Treated as a fresh start; scan commences from its configured start ledger or cursor without resuming prior aggregates.
+- **Corrupt**: Throws typed error (`AggregateScanCheckpointError`, `VolumeSeriesCheckpointError`, or `ResolutionLatencyCheckpointError`) detailing the format or syntax error rather than corrupting state.
