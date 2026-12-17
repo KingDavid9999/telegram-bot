@@ -8,6 +8,8 @@
  *    them can derive rates with `rate()` / `increase()` reliably.
  *  - Gauges represent momentary state (e.g. consecutive_failures) that can
  *    go up or down.
+ *  - RPC latency is a fixed-bucket histogram keyed by a constant provider
+ *    identity and a bounded operation class; the RPC URL is never a label.
  *  - The output format is Prometheus text exposition v0.0.4, which every
  *    current Prometheus/OpenMetrics scraper understands.
  *  - Secrets: the /metrics response carries only operational counters derived
@@ -43,6 +45,11 @@ import {
   type ServiceLevelWindowReport,
   ServiceLevelWindow,
   formatServiceLevelWindow,
+} from "./stellar/metrics.js";
+
+import {
+  RpcLatencyHistogram,
+  type RpcLatencySnapshot,
 } from "./stellar/metrics.js";
 
 export {
@@ -338,6 +345,18 @@ export interface LabeledGauge {
   value(labels: Readonly<Record<string, string>>): number;
 }
 
+export interface CreateMetricsOptions {
+  /** Optional custom finite upper bounds (in ms) for RPC latency buckets. */
+  rpcLatencyBucketsMs?: readonly number[];
+}
+
+export interface RpcLatencyMetrics {
+  /** Record one RPC latency observation; provider identity is always fixed. */
+  observe(operation: unknown, durationMs: number): void;
+  /** Read the fixed-bucket snapshot for the current process. */
+  snapshot(): RpcLatencySnapshot;
+}
+
 /** A running HTTP server returned by {@link MetricsRegistry.startServer}. */
 export interface MetricsServer {
   /** The port the server is actually listening on. */
@@ -460,6 +479,8 @@ export interface MetricsRegistry {
     help: string,
     labelNames: readonly string[],
   ): LabeledGauge;
+  /** Fixed-bucket RPC latency histogram by bounded operation class. */
+  rpcLatency: RpcLatencyMetrics;
 
   /**
    * Render the registry as a Prometheus text exposition string.
@@ -648,12 +669,13 @@ function makeLabeledCounter(name: string, help: string, labels: readonly string[
   };
 }
 
-export interface MetricsOptions {
+export interface MetricsOptions extends CreateMetricsOptions {
   /** Optional capacity of the bounded rolling service-level window. */
   serviceLevelWindowSize?: number | undefined;
 }
 
 export function createMetrics(options?: MetricsOptions): MetricsRegistry {
+  const rpcLatencyHistogram = new RpcLatencyHistogram(options?.rpcLatencyBucketsMs);
   const droppedSamples = makeLabeledCounter(
     `${METRICS_PREFIX}dropped_samples_total`,
     "Metric samples dropped before exposure, by bounded reason.",
@@ -1016,6 +1038,12 @@ export function createMetrics(options?: MetricsOptions): MetricsRegistry {
         lines.push(`${family.name}${renderedLabels} ${val}`);
       }
     }
+    lines.push(
+      ...rpcLatencyHistogram.renderPrometheusLines(
+        `${METRICS_PREFIX}rpc_request_latency_ms`,
+        "Soroban RPC latency in milliseconds across fixed buckets by operation.",
+      ),
+    );
 
     // Prometheus text format requires a trailing newline.
     return lines.join("\n") + "\n";
@@ -1232,6 +1260,10 @@ export function createMetrics(options?: MetricsOptions): MetricsRegistry {
     pendingDeliveryQueueAge,
     registerLabeledCounter,
     registerLabeledGauge,
+    rpcLatency: {
+      observe: (operation, durationMs) => rpcLatencyHistogram.observe(operation, durationMs),
+      snapshot: () => rpcLatencyHistogram.snapshot(),
+    },
     render,
     startServer,
   };

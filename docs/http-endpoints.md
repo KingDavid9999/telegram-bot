@@ -325,6 +325,14 @@ before exposition:
   line feeds (`\n` -> `\n`) per Prometheus text format v0.0.4, while rejecting
   disallowed C0/DEL/C1 control characters (`\r`, `\0`, `\t`, ANSI ESC `\x1b`,
   etc.) with `MetricLabelError` (`CONTROL_CHARACTER_IN_LABEL_VALUE`).
+`GET /metrics` also emits `mimir_telegram_rpc_request_latency_ms` (`_bucket`,
+`_sum`, `_count`): a Prometheus histogram of timed RPC awaits (`getEvents` pages
+and a `getHealth` probe when the scan performs one), in milliseconds. Bounds are
+fixed (`5`, `10`, `25`, `50`, `100`, `250`, `500`, `1_000`, `5_000`, `15_000`,
+plus `+Inf`) and the only series labels are `network`, the constant
+`provider="soroban-rpc"`, and a bounded `operation` (`health`, `events`,
+`other`). `STELLAR_RPC_URL` — including any query string or host — is never a
+label.
 
 ```bash
 curl -s http://127.0.0.1:8787/metrics
@@ -449,6 +457,7 @@ corrupting the exposition output:
   time rather than producing a `# TYPE`/`# HELP` line that disagrees with the
   value line. The error exposes `metricName`, `field` (`"type"` | `"help"`),
   `existing`, and `attempted` for programmatic inspection.
+| `mimir_bot_rpc_request_latency_ms` | histogram | Fixed-bucket RPC latency in ms by bounded operation class and constant `provider="soroban-rpc"`; no URL or query-string labels |
 
 ```bash
 METRICS_PORT=9090  # in .env or environment
