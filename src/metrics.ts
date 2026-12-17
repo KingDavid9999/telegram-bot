@@ -749,6 +749,14 @@ export function createMetrics(options?: MetricsOptions): MetricsRegistry {
     `${METRICS_PREFIX}pending_delivery_queue_age_seconds`,
     "Age in seconds of pending deliveries in queue, partitioned by stable destination class.",
   );
+  const deadLetterEntries = makeGauge(
+    `${METRICS_PREFIX}dead_letter_entries`,
+    "Entries currently held in the dead-letter queue (0 when the queue is disabled).",
+  );
+  const deadLetterCapacity = makeGauge(
+    `${METRICS_PREFIX}dead_letter_capacity`,
+    "Maximum entries the dead-letter queue can hold (0 when the queue is disabled).",
+  );
 
   const counters = [
     pollCycles,
@@ -773,6 +781,8 @@ export function createMetrics(options?: MetricsOptions): MetricsRegistry {
     activityBaselineEvents,
     lastNotificationAgeMs,
     maxNotificationAgeMs,
+    deadLetterEntries,
+    deadLetterCapacity,
   ];
   const histograms = [pendingDeliveryQueueAge];
 
