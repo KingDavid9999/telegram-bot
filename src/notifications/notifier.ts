@@ -16,7 +16,7 @@
 import { createHash } from "node:crypto";
 import type { Bot } from "grammy";
 
-import { applyChatMigration, type BotConfig } from "../config.js";
+import { applyChatMigration, type BotConfig, type TelegramRoute } from "../config.js";
 import { DEFAULT_MAX_LEN, redactText } from "../redact.js";
 import type { ContractSource } from "../stellar/decode.js";
 import {
@@ -425,6 +425,12 @@ export function createNotifier(
   const secrets = typeof config.botToken === "string" ? [config.botToken] : [];
   const sendJournal = options?.sendJournal;
   const now = options?.now ?? Date.now;
+  // Index verified routes by chatId for topic lookup at send time. Routes are
+  // verified (verifyRoutes) before createNotifier is called.
+  const routeMap = new Map<string, TelegramRoute>();
+  for (const route of config.routes ?? []) {
+    routeMap.set(route.chatId, route);
+  }
 
   function resolveMigratedChatId(chatId: string): string {
     let current = chatId;
@@ -564,7 +570,7 @@ export function createNotifier(
     const rawDestinations: readonly NotificationDestination[] =
       extra?.destinations && extra.destinations.length > 0
         ? extra.destinations
-        : [{ chatId: defaultChatId, topicId: extra?.topicId }];
+        : [{ chatId: defaultChatId, topicId: extra?.topicId ?? routeMap.get(defaultChatId)?.topicId }];
 
     // Deduplicate destinations by (chatId, topicId) while preserving order.
     const seen = new Set<string>();
