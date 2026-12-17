@@ -13,6 +13,11 @@
  *  - Secrets: the /metrics response carries only operational counters derived
  *    from in-process state. It never echoes env vars, bot tokens, or cursor
  *    file contents.
+ *  - Duplicate registration: a second call to register() with the same name
+ *    is accepted silently when the type and help string are identical
+ *    (idempotent). A conflicting type or help string throws
+ *    MetricRegistrationError so callers find mismatches at construction time
+ *    rather than producing corrupt Prometheus exposition output.
  *
  * Usage:
  *   const metrics = createMetrics();
@@ -58,6 +63,32 @@ import type { Socket } from "node:net";
 import { DEFAULT_HEALTH_SHUTDOWN_GRACE_MS } from "./config.js";
 
 // ── Metric types ──────────────────────────────────────────────────────────────
+
+/** The two scalar Prometheus metric kinds {@link MetricsRegistry.register} supports. */
+export type MetricType = "counter" | "gauge";
+
+/**
+ * Thrown when a name is registered a second time with a different type or a
+ * different help string. Identical re-registration is accepted silently.
+ *
+ * The message is deterministic and value-free: it names the metric name, the
+ * field that conflicted (`type` or `help`), and the existing vs. attempted
+ * values, so the caller can fix the mismatch without reading private state.
+ */
+export class MetricRegistrationError extends Error {
+  constructor(
+    public readonly metricName: string,
+    public readonly field: "type" | "help",
+    public readonly existing: string,
+    public readonly attempted: string,
+  ) {
+    super(
+      `Metric "${metricName}" is already registered with ${field} "${existing}"; ` +
+        `cannot re-register with ${field} "${attempted}"`,
+    );
+    this.name = "MetricRegistrationError";
+  }
+}
 
 export interface Counter {
   /** Increment by 1 (default) or by `delta` (must be ≥ 0). */
@@ -274,6 +305,20 @@ export interface MetricsRegistry {
    * Includes HELP and TYPE comment lines so Prometheus autodiscovery works.
    */
   render(): string;
+
+  /**
+   * Register a metric by name.
+   *
+   * - **First call** for a name: creates and stores the metric, returns it.
+   * - **Identical re-registration** (same `name`, `type`, and `help`): returns
+   *   the existing metric unchanged, including the built-in metrics.
+   * - **Conflicting re-registration** (same `name`, different `type` or
+   *   `help`): throws {@link MetricRegistrationError} instead of corrupting the
+   *   Prometheus exposition output.
+   */
+  register(name: string, type: "counter", help: string): Counter;
+  register(name: string, type: "gauge", help: string): Gauge;
+  register(name: string, type: MetricType, help: string): Counter | Gauge;
 
   /**
    * Start an HTTP server on `port` that serves GET /metrics.
@@ -570,6 +615,42 @@ export function createMetrics(options?: MetricsOptions): MetricsRegistry {
   ];
   const histograms = [pendingDeliveryQueueAge];
 
+  /** Every scalar metric by exposition name; guards against duplicate registration. */
+  const registry = new Map<string, { type: MetricType; help: string; metric: Counter | Gauge }>();
+  const track = (name: string, type: MetricType, help: string, metric: Counter | Gauge): void => {
+    const existing = registry.get(name);
+    if (existing !== undefined) {
+      if (existing.type !== type) throw new MetricRegistrationError(name, "type", existing.type, type);
+      throw new MetricRegistrationError(name, "help", existing.help, help);
+    }
+    registry.set(name, { type, help, metric });
+  };
+  for (const c of counters) track(c._name, "counter", c._help, c);
+  for (const g of gauges) track(g._name, "gauge", g._help, g);
+
+  function register(name: string, type: MetricType, help: string): Counter | Gauge {
+    const existing = registry.get(name);
+    if (existing !== undefined) {
+      if (existing.type !== type) {
+        throw new MetricRegistrationError(name, "type", existing.type, type);
+      }
+      if (existing.help !== help) {
+        throw new MetricRegistrationError(name, "help", existing.help, help);
+      }
+      return existing.metric;
+    }
+    if (type === "counter") {
+      const metric = makeCounter(name, help);
+      counters.push(metric);
+      registry.set(name, { type, help, metric });
+      return metric;
+    }
+    const metric = makeGauge(name, help);
+    gauges.push(metric);
+    registry.set(name, { type, help, metric });
+    return metric;
+  }
+
   const baseFailedInc = notificationsFailed.inc;
   notificationsFailed.inc = (delta = 1) => {
     baseFailedInc(delta);
@@ -802,6 +883,7 @@ export function createMetrics(options?: MetricsOptions): MetricsRegistry {
   }
 
   return {
+    register: register as MetricsRegistry["register"],
     pollCycles,
     rpcRequests,
     rpcErrors,
