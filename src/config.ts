@@ -217,6 +217,12 @@ export interface TelegramRoute {
    * that topic instead of the channel's main thread. Absent means the main thread.
    */
   messageThreadId?: number;
+  /**
+   * Optional per-route notification language preference (e.g. `"en"`, `"es"`, `"es-MX"`).
+   * When omitted or unsupported, notification renderers fall back deterministically
+   * to the global config locale (or {@link DEFAULT_LOCALE}).
+   */
+  locale?: string;
 }
 
 /**
