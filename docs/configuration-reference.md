@@ -53,6 +53,11 @@ Previews are read-only: they perform no Telegram API calls, do not advance the c
 - **Conflicting terminal events**: The resolution-latency reducer (`src/stellar/resolution-latency.ts`) tracks terminal events per identity. If two or more terminal events for the same identity disagree on their resolution (for example, one reports `resolved` and another reports `cancelled`), the reducer does **not** silently keep the last event. It returns an explicit inconsistency result naming the identity and the conflicting resolutions, and no latency summary is produced for that identity.
 - Identical repeated terminal events for the same identity are treated as duplicates and do not constitute a conflict.
 - This is a read-only analytical behavior. It does not alter notification dispatch, the cursor, or any on-chain state.
+### Operator Digest Preview
+Operators can inspect the current pending digest window via `/digestpreview [grouped|flat]` (backed by `previewPendingDigest` in `src/notifications/digest-preview.ts` and the optional `digestWindow` dependency on `CommandDeps`).
+- **Live builder, non-consuming**: renders pending events through `formatDigest` without draining or mutating the pending window (for example, `DeferredQueue.peek()`), so subsequent scheduled flushes still receive all pending events.
+- **Operator authorization**: protected by the existing `OPERATOR_TELEGRAM_USER_ID` gate (`operatorOnly: true`, `hidden: true`). Non-operators and deployments without `OPERATOR_TELEGRAM_USER_ID` are silently ignored without reading the pending window.
+- **Completeness & schedule**: preserves period completeness metadata (`rpc_gap`, `restart`) and displays the next scheduled digest timestamp when provided.
 
 ### Health Reporting
 - `HEALTH_HOST` & `HEALTH_PORT`: Binds a local HTTP endpoint for health probes (e.g., Kubernetes liveness probes). Set port to 0 to disable.
@@ -73,6 +78,7 @@ Previews are read-only: they perform no Telegram API calls, do not advance the c
 
 ### Broadcast Confirmations
 - **Behavior**: `/broadcast` confirmations are bound to the issuing operator, the chat in which they were issued, and the action (confirm or cancel). Each identity is consumed on first use.
+- **Pending List & Explicit Cancellation**: Operators in private chat can inspect their active pending confirmations with `/broadcast list` (or `/confirmations`) and explicitly cancel an action by ID (`/broadcast cancel <id>`, `/confirmations cancel <id>`, `/confirmations cancel all`, or via the inline cancel button). The pending confirmation store and listing are bounded to `MAX_PENDING_CONFIRMATIONS` (20 entries, oldest evicted at capacity). Listings show only the current operator's unexpired actions with remaining time and expiry timestamp, and report only destination counts so target chat IDs or other operators' actions are never exposed.
 - **Restarts**: When `BROADCAST_CONFIRMATION_STORE_PATH` is set, identities survive restarts. Replayed or expired confirmations are rejected after a restart. Without it, pending confirmations are lost on restart and are rejected as unknown.
 
 ### Cursor Management and Restarts
