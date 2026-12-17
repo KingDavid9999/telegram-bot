@@ -6,10 +6,18 @@
  * an `intent` but no `done` identify notifications that may or may not have
  * been delivered -- instead of guessing from the cursor.
  *
+ * A `timeout` line is written when the HTTP call to Telegram timed out before
+ * a response was received. A pending intent that also has a matching `timeout`
+ * line is a **confirmed-unknown outcome**: Telegram may have received the
+ * message even though the client did not. This is distinct from a plain pending
+ * intent (crashed before or during the send, no timeout observed). Both cases
+ * leave the notification potentially sent, but the timeout case gives recovery
+ * tooling a stronger signal for de-duplication decisions.
+ *
  * Every append is fsynced before it returns, so a journal entry survives an
  * abrupt termination. The file is JSONL and is kept bounded by compaction:
  * resolved (`intent` + `done`) pairs are dropped, leaving only unresolved
- * intents.
+ * intents and any associated `timeout` lines.
  *
  * The journal is best-effort: a write failure is logged and the poller carries
  * on, falling back to guessing from the cursor exactly as it does today.
@@ -34,7 +42,7 @@ export interface JournalDestination {
 }
 
 export interface JournalEntry {
-  kind: "intent" | "done" | "error";
+  kind: "intent" | "done" | "error" | "timeout";
   id: string;
   source: string;
   ledger: number;
@@ -54,6 +62,12 @@ export interface JournalEntry {
   /** Sanitized, redacted, and length-bounded error description. */
   errorDescription?: string;
   at: number;
+  /**
+   * Bounded, scrubbed description of the timeout that produced this entry.
+   * Only present on `timeout` lines; never on `intent` or `done` lines.
+   * Never contains bot tokens or raw chat ids.
+   */
+  timeoutReason?: string;
 }
 
 export type OrphanReason = "removed_route" | "network_changed";
@@ -126,6 +140,21 @@ export interface SendJournal {
     secrets?: readonly string[];
     at?: number;
   }): Promise<void>;
+  /**
+   * Record that a send attempt for `id` timed out before Telegram responded.
+   * The notification may or may not have been delivered. This is distinct from
+   * a confirmed rejection (4xx error) or a crash before the send was attempted.
+   * `timeoutReason` is a bounded, pre-scrubbed description; never persisted raw.
+   */
+  recordTimeout(id: string, timeoutReason?: string): Promise<void>;
+  /**
+   * Pending intents that also have at least one matching `timeout` line.
+   * These are **confirmed-unknown outcomes**: the HTTP call reached Telegram's
+   * endpoint but the client did not receive a response, so the notification
+   * may have been accepted. Callers should not retry without de-duplication
+   * and must not claim exactly-once delivery.
+   */
+  loadUnknownOutcomes(): Promise<JournalEntry[]>;
   /** Intents with no matching done or error: notifications/destinations that may have been sent. */
   loadPending(): Promise<JournalEntry[]>;
   /** Unfinished destination intents for a specific event id. */
@@ -429,6 +458,34 @@ export function createSendJournal(options: SendJournalOptions): SendJournal {
     return { valid, orphaned, discarded, rerouted, reroutedEntries };
   }
 
+  async function recordTimeout(id: string, timeoutReason?: string): Promise<void> {
+    const entry: JournalEntry = {
+      kind: "timeout",
+      id,
+      source: "",
+      ledger: 0,
+      eventName: "",
+      at: now(),
+    };
+    if (typeof timeoutReason === "string" && timeoutReason.trim().length > 0) {
+      // Bound the reason string to avoid persisting unbounded remote payloads.
+      entry.timeoutReason = timeoutReason.slice(0, 200);
+    }
+    await append(entry);
+  }
+
+  async function loadUnknownOutcomes(): Promise<JournalEntry[]> {
+    const entries = await readLines();
+    const timedOut = new Set<string>();
+    for (const entry of entries) {
+      if (entry.kind === "timeout") timedOut.add(entry.id);
+    }
+    // Pending intents that also have at least one timeout line: the send
+    // reached Telegram's endpoint but the response was not received.
+    const pending = await loadPending();
+    return pending.filter((e) => timedOut.has(e.id));
+  }
+
   async function compact(): Promise<void> {
     const entries = await readLines();
     const done = new Set<string>();
@@ -450,7 +507,11 @@ export function createSendJournal(options: SendJournalOptions): SendJournal {
     const errors = entries.filter((e) => e.kind === "error");
     const errorBudget = Math.max(0, maxEntries - unresolved.length);
     const keptErrors = errorBudget > 0 ? errors.slice(-errorBudget) : [];
-    await persist([...unresolved, ...keptErrors]);
+    // Timeout lines are kept while their intent is still unresolved so the
+    // unknown-outcome signal survives compaction.
+    const unresolvedIds = new Set(unresolved.map((e) => e.id));
+    const timeouts = entries.filter((e) => e.kind === "timeout" && unresolvedIds.has(e.id));
+    await persist([...unresolved, ...timeouts, ...keptErrors]);
   }
 
   async function journalStats(): Promise<SendJournalStats> {
@@ -476,6 +537,8 @@ export function createSendJournal(options: SendJournalOptions): SendJournal {
     recordIntent,
     recordDone,
     recordError,
+    recordTimeout,
+    loadUnknownOutcomes,
     loadPending,
     loadPendingForEvent,
     classifyPending,
