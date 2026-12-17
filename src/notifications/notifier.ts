@@ -13,6 +13,7 @@
  *   - {@link routeStatus}      — actionable status when zero routes are active
  */
 
+import { createHash } from "node:crypto";
 import type { Bot } from "grammy";
 
 import { applyChatMigration, type BotConfig } from "../config.js";
@@ -23,8 +24,15 @@ import {
   type ExplorerKeyboard,
 } from "./format.js";
 import { DEFAULT_SILENT_EVENTS, isSilent } from "./priority.js";
+import type { SendJournal } from "./send-journal.js";
 
 // ── SendExtra ────────────────────────────────────────────────────────────────
+
+/** A Telegram destination: a chat id plus an optional forum topic (thread) id. */
+export interface NotificationDestination {
+  chatId: string;
+  topicId?: number | undefined;
+}
 
 /** Extra Telegram send options the poller may attach to a notification. */
 export interface SendExtra {
@@ -48,6 +56,15 @@ export interface SendExtra {
   replyToMessageId?: number | undefined;
   /** Decoded contract event name used to apply silent-notification policy. */
   eventName?: string | undefined;
+  /** Optional Telegram forum topic id (`message_thread_id`) for single-route sends. */
+  topicId?: number | undefined;
+  /** Optional explicit list of destinations (each with chatId and optional topicId). */
+  destinations?: readonly NotificationDestination[] | undefined;
+  /**
+   * When true and a `sendJournal` is attached, only send to destinations that
+   * have an unresolved intent in the journal for `eventRef.eventId`.
+   */
+  recoverOnly?: boolean | undefined;
 }
 
 // ── isMarkdownParseError ─────────────────────────────────────────────────────
@@ -101,9 +118,14 @@ export function extractMigrateToChatId(err: unknown): string | null {
   return null;
 }
 
+/** Optional dependencies for {@link createNotifier}. */
 export interface NotifierOptions {
   /** Optional callback invoked when a route is updated via `migrate_to_chat_id`. */
   onRouteMigrated?: ((fromChatId: string, toChatId: string) => void) | undefined;
+  /** Optional send journal for persisting per-destination delivery outcomes. */
+  sendJournal?: SendJournal | undefined;
+  /** Clock override for journal timestamps (defaults to `Date.now`). */
+  now?: (() => number) | undefined;
 }
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
@@ -118,6 +140,11 @@ function eventRefLabel(eventRef: SendExtra["eventRef"]): string {
   }
   if (typeof eventRef.eventId === "string" && eventRef.eventId) parts.push(eventRef.eventId);
   return parts.length > 0 ? ` (${parts.join(" ")})` : "";
+}
+
+/** Stable dedupe key for a (chatId, topicId) destination. */
+function destinationKey(chatId: string, topicId?: number): string {
+  return `${chatId}\0${topicId !== undefined ? String(topicId) : ""}`;
 }
 
 /** Resolves the destination chat id for a contract source. */
@@ -276,6 +303,8 @@ export function createNotifier(
 ): Notifier {
   const migrations = new Map<string, string>();
   const secrets = typeof config.botToken === "string" ? [config.botToken] : [];
+  const sendJournal = options?.sendJournal;
+  const now = options?.now ?? Date.now;
 
   function resolveMigratedChatId(chatId: string): string {
     let current = chatId;
@@ -313,8 +342,10 @@ export function createNotifier(
     silentOption: { disable_notification?: boolean },
     extra?: SendExtra,
     omitReplyTo = false,
+    topicId?: number,
   ): Promise<void> {
     const replyToMessageId = omitReplyTo ? undefined : extra?.replyToMessageId;
+    const threadOption = topicId !== undefined ? { message_thread_id: topicId } : {};
 
     // Oversized payloads go out as ordered chunks under Telegram's limit. The
     // thread reply rides on the first chunk and the explorer button on the
@@ -324,6 +355,7 @@ export function createNotifier(
       for (const [index, part] of parts.entries()) {
         await bot.api.sendMessage(chatId, part, {
           ...notificationOptions,
+          ...threadOption,
           ...(index === parts.length - 1 && extra?.reply_markup
             ? { reply_markup: extra.reply_markup }
             : {}),
@@ -338,6 +370,7 @@ export function createNotifier(
     try {
       await bot.api.sendMessage(chatId, text, {
         ...notificationOptions,
+        ...threadOption,
         ...(extra?.reply_markup ? { reply_markup: extra.reply_markup } : {}),
         ...(replyToMessageId !== undefined
           ? { reply_parameters: { chat_id: chatId, message_id: replyToMessageId } }
@@ -362,6 +395,7 @@ export function createNotifier(
       await bot.api.sendMessage(chatId, fallback, {
         link_preview_options: notificationOptions.link_preview_options,
         ...silentOption,
+        ...threadOption,
         ...(extra?.reply_markup ? { reply_markup: extra.reply_markup } : {}),
         ...(replyToMessageId !== undefined
           ? { reply_parameters: { chat_id: chatId, message_id: replyToMessageId } }
@@ -387,7 +421,33 @@ export function createNotifier(
       return;
     }
 
-    const chatId = resolveChatId(config, source);
+    const defaultChatId = resolveChatId(config, source);
+    const rawDestinations: readonly NotificationDestination[] =
+      extra?.destinations && extra.destinations.length > 0
+        ? extra.destinations
+        : [{ chatId: defaultChatId, topicId: extra?.topicId }];
+
+    // Deduplicate destinations by (chatId, topicId) while preserving order.
+    const seen = new Set<string>();
+    let destinations: NotificationDestination[] = [];
+    for (const dest of rawDestinations) {
+      const key = destinationKey(dest.chatId, dest.topicId);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      destinations.push(dest);
+    }
+
+    const eventId = extra?.eventRef?.eventId;
+    if (sendJournal && extra?.recoverOnly && eventId) {
+      const pending = await sendJournal.loadPendingForEvent(eventId);
+      const pendingKeys = new Set(
+        pending.map((entry) => destinationKey(entry.chatId ?? "", entry.topicId)),
+      );
+      destinations = destinations.filter((dest) =>
+        pendingKeys.has(destinationKey(dest.chatId, dest.topicId)),
+      );
+      if (destinations.length === 0) return;
+    }
 
     // Select link preview settings based on the contract source.
     // Commands (where source is undefined) always use TELEGRAM_OPTIONS (disabled).
@@ -402,16 +462,61 @@ export function createNotifier(
       ...silentOption,
     };
 
-    try {
-      await sendToChat(chatId, text, notificationOptions, silentOption, extra);
-    } catch (err) {
-      const migratedTo = extractMigrateToChatId(err);
-      if (migratedTo && migrateRoute(chatId, migratedTo)) {
-        await sendToChat(migratedTo, text, notificationOptions, silentOption, extra, true);
-        return;
+    if (sendJournal && eventId && !extra?.recoverOnly) {
+      const textHash = createHash("sha256").update(text).digest("hex").slice(0, 16);
+      const ledger = extra?.eventRef?.ledger ?? 0;
+      const eventName = extra?.eventName ?? "";
+      const eventSource = source ?? extra?.eventRef?.source ?? "";
+      const at = now();
+      for (const dest of destinations) {
+        try {
+          await sendJournal.recordIntent({
+            id: eventId,
+            source: eventSource,
+            ledger,
+            eventName,
+            chatId: dest.chatId,
+            ...(dest.topicId !== undefined ? { topicId: dest.topicId } : {}),
+            textHash,
+            at,
+          });
+        } catch (err) {
+          console.error(
+            `[notifier] send journal intent failed for ${eventId}: ${safeErrorMessage(err, secrets)}`,
+          );
+        }
       }
-      throw err;
     }
+
+    const recordDone = async (dest: NotificationDestination, outcome: "sent" | "failed"): Promise<void> => {
+      if (!sendJournal || !eventId) return;
+      try {
+        await sendJournal.recordDone(eventId, dest, outcome);
+      } catch (err) {
+        console.error(
+          `[notifier] send journal done failed for ${eventId}: ${safeErrorMessage(err, secrets)}`,
+        );
+      }
+    };
+
+    let firstError: unknown;
+    for (const dest of destinations) {
+      try {
+        try {
+          await sendToChat(dest.chatId, text, notificationOptions, silentOption, extra, false, dest.topicId);
+        } catch (err) {
+          // A group upgraded to a supergroup: follow migrate_to_chat_id once.
+          const migratedTo = extractMigrateToChatId(err);
+          if (!migratedTo || !migrateRoute(dest.chatId, migratedTo)) throw err;
+          await sendToChat(migratedTo, text, notificationOptions, silentOption, extra, true, dest.topicId);
+        }
+        await recordDone(dest, "sent");
+      } catch (err) {
+        await recordDone(dest, "failed");
+        if (firstError === undefined) firstError = err;
+      }
+    }
+    if (firstError !== undefined) throw firstError;
   };
 
   return Object.assign(notify, { migrateRoute, resolveChatId: resolveMigratedChatId });
