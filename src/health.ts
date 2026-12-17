@@ -25,6 +25,8 @@ import {
 } from "./config.js";
 import type { LogCapture } from "./logger.js";
 import { formatMetricLabels } from "./metrics.js";
+import type { DecodedEvent } from "./stellar/decode.js";
+import { buildAtomFeed } from "./stellar/feed.js";
 import { safeErrorMessage } from "./notifications/format.js";
 import type { PollerStatus } from "./poller.js";
 import { redactText } from "./redact.js";
@@ -42,6 +44,8 @@ export interface HealthDeps {
   now?: () => number;
   /** Optional handler for Telegram webhook mode (POST /telegram-webhook). */
   webhookHandler?: ((req: http.IncomingMessage, res: http.ServerResponse) => void) | undefined;
+  /** Retained decoded events served by the opt-in read-only Atom route. */
+  atomEvents?: (() => readonly DecodedEvent[]) | undefined;
   /**
    * Optional provenance reader for deterministic tests. Defaults to
    * {@link configProvenance}; either way only key names and origins are served.
@@ -869,6 +873,44 @@ export function startHealthServer(deps: HealthDeps): HealthServer {
       return;
     }
 
+    if (config.atomFeedEnabled && url.pathname === "/atom") {
+      if (method !== "GET") {
+        res.writeHead(405, {
+          allow: "GET",
+          "cache-control": "no-store",
+          ...(closing ? { connection: "close" } : {}),
+          "content-length": "0",
+        });
+        res.end();
+        return;
+      }
+      const cap = config.atomFeedMaxEntries > 0 ? config.atomFeedMaxEntries : 50;
+      const retained = deps.atomEvents?.() ?? [];
+      const events = retained.slice(-cap);
+      const selfUrl =
+        config.atomFeedSelfUrl ?? `http://${config.healthHost}:${config.healthPort}/atom`;
+      let xml: string;
+      try {
+        xml = buildAtomFeed(events, {
+          title: `Mimir Events (${networkLabel(config)})`,
+          selfUrl,
+          config,
+        });
+      } catch {
+        // A feed that cannot be built must answer, never crash the listener.
+        sendJson(res, 500, { ok: false, error: "atom_feed_unavailable" }, closing);
+        return;
+      }
+      res.writeHead(200, {
+        "content-type": "application/atom+xml; charset=utf-8",
+        "cache-control": "no-store",
+        ...(closing ? { connection: "close" } : {}),
+        "content-length": Buffer.byteLength(xml),
+      });
+      res.end(xml);
+      return;
+    }
+
     if ((method === "GET" || method === "HEAD") && url.pathname === "/") {
       if (method === "HEAD") {
         sendHead(res, 200, "application/json; charset=utf-8", closing);
@@ -882,6 +924,7 @@ export function startHealthServer(deps: HealthDeps): HealthServer {
           health: "/health",
           live: "/health/live",
           metrics: "/metrics",
+          ...(config.atomFeedEnabled ? { atom: "/atom" } : {}),
         },
         closing,
       );
@@ -915,6 +958,7 @@ export function startHealthServer(deps: HealthDeps): HealthServer {
   const url = `http://${config.healthHost}:${port}`;
   console.log(
     `[health] listening on ${url} (GET /health, GET /health/live` +
+      `${config.atomFeedEnabled ? ", GET /atom" : ""}` +
       `${logs && logs.capacity() > 0 ? ", GET /health/diag" : ""})`,
   );
 

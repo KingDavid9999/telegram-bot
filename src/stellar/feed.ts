@@ -181,6 +181,19 @@ export function safeHttpsUrl(url: string): string | null {
   }
 }
 
+/** A plain `http:` URL with a host and no embedded credentials, or null. */
+function credentialFreeHttpUrl(url: string): string | null {
+  try {
+    const parsed = new URL(url);
+    if (parsed.protocol !== "http:") return null;
+    if (parsed.username !== "" || parsed.password !== "") return null;
+    if (!parsed.hostname) return null;
+    return url;
+  } catch {
+    return null;
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Feed filtering
 // ---------------------------------------------------------------------------
@@ -510,8 +523,12 @@ export function buildAtomFeed(
 
   const metadata = resolveAtomFeedMetadata(filteredEvents, options);
 
+  // Only an https, credential-free selfUrl becomes a rel="self" link. A
+  // credential-free http URL (the endpoint's derived default) may still name
+  // the feed in <id>; anything else, including embedded credentials, is rejected.
   const validSelfUrl = safeHttpsUrl(selfUrl);
-  if (validSelfUrl === null) {
+  const feedId = validSelfUrl ?? credentialFreeHttpUrl(selfUrl);
+  if (feedId === null) {
     throw new TypeError("Atom feed selfUrl must be a valid HTTPS URL without credentials");
   }
 
@@ -531,7 +548,7 @@ export function buildAtomFeed(
   }
 
   lines.push(
-    `  <id>${escapeXml(validSelfUrl)}</id>`,
+    `  <id>${escapeXml(feedId)}</id>`,
     `  <updated>${escapeXml(stripXmlIllegal(metadata.updatedAt))}</updated>`,
   );
 
@@ -737,4 +754,26 @@ export function buildJsonFeed(
   options: JsonFeedOptions,
 ): string {
   return JSON.stringify(buildJsonFeedDocument(events, options), null, 2);
+}
+export class AtomEventRing {
+  private readonly events: DecodedEvent[] = [];
+
+  constructor(readonly capacity: number) {
+    if (!Number.isInteger(capacity) || capacity < 1) {
+      throw new RangeError("AtomEventRing capacity must be a positive integer");
+    }
+  }
+
+  push(event: DecodedEvent): void {
+    this.events.push(event);
+    if (this.events.length > this.capacity) this.events.shift();
+  }
+
+  snapshot(): readonly DecodedEvent[] {
+    return [...this.events];
+  }
+
+  get size(): number {
+    return this.events.length;
+  }
 }

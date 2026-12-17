@@ -102,6 +102,13 @@ Shareable event archives (JSONL captures produced by the archive helpers) can be
 - `LOG_FILE`: Optional path for a local JSONL operational log. Unset by default; records are appended as redacted JSON lines regardless of `LOG_FORMAT`.
 - `LOG_FILE_MAX_BYTES`: Rotation threshold in bytes (10 MiB by default; invalid values fall back to the default).
 - `LOG_FILE_MAX_FILES`: Total local files retained, including the active file (5 by default, clamped to 1–50). `1` keeps only the active file.
+- `HEALTH_AUTH_TOKEN`: Optional bearer token; all health-lister routes, including the Atom feed, require it when set. Required in practice when binding beyond loopback.
+
+### Read-only Atom Feed
+- `ATOM_FEED_ENABLED`: Enables `GET /atom` on the health listener. Defaults to `false`.
+- `ATOM_FEED_MAX_ENTRIES`: Maximum decoded events retained in memory for the feed (default `50`, minimum `1`). Oldest entries are dropped first.
+- `ATOM_FEED_SELF_URL`: Optional public https URL used as the feed's self link; unset derives a loopback http URL (used as `<id>` only).
+- The feed is read-only, makes no exactly-once delivery claim, and never signs or submits chain transactions. See [HTTP endpoints](http-endpoints.md).
 
 ## Operational Behavior
 
