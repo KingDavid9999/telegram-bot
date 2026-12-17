@@ -140,6 +140,17 @@ npx tsx src/dlq-cli.ts recover --file data/dead-letter.json --source market --li
 ```
 
 If interrupted (by `--limit`, `AbortSignal`, or process exit), the checkpoint stores a bounded list of acknowledged entry IDs (`DEAD_LETTER_CHECKPOINT_MAX_IDS = 500`) so subsequent runs resume without reprocessing already-acknowledged entries.
+## Operator Inspection CLI (`src/dlq-cli.ts`)
+
+Operators can inspect queue status and entries offline without editing JSON by hand:
+
+```bash
+# Destination-safe summary (counts and reason categories only; omits message text and chat ids)
+npx tsx src/dlq-cli.ts status [--file PATH] [--json]
+
+# List parked entries (chat ids redacted)
+npx tsx src/dlq-cli.ts list [--file PATH] [--json]
+```
 
 ## Operator Inspection with `jq`
 
