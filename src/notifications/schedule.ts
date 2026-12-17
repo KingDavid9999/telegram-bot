@@ -3,6 +3,12 @@ import { mkdir, open, readFile, rename } from "node:fs/promises";
 import { dirname } from "node:path";
 import type { DigestPeriodCompleteness } from "./digest-grouping.js";
 import path from "node:path";
+import {
+  extractWindow,
+  getUtcMinutesOfDay,
+  isInQuietHours,
+  type QuietHoursPolicy,
+} from "./quiet-hours.js";
 
 export type ScheduleKind = "daily" | "weekly";
 
@@ -114,6 +120,49 @@ export function nextRun(schedule: Schedule, nowMs: number): number {
   return candidate > nowMs ? candidate : candidate + MS_PER_WEEK;
 }
 
+/**
+ * Return the next UTC timestamp (ms) at or after `nowMs` that is outside
+ * `policy`'s quiet-hours window. Returns `nowMs` unchanged when no quiet-hours
+ * window is active at `nowMs`.
+ */
+export function nextAllowedWindowStart(
+  policy: QuietHoursPolicy | undefined,
+  nowMs: number,
+): number {
+  if (!Number.isFinite(nowMs)) {
+    throw new ScheduleParseError("nowMs must be a finite number");
+  }
+  if (!policy || !isInQuietHours(policy, nowMs)) {
+    return nowMs;
+  }
+  const win = extractWindow(policy);
+  if (!win || win.startMinutes === win.endMinutes) {
+    return nowMs;
+  }
+  const dayStart = startOfUtcDay(nowMs);
+  const currentMinutes = getUtcMinutesOfDay(nowMs);
+  if (win.startMinutes < win.endMinutes) {
+    return dayStart + win.endMinutes * 60 * 1000;
+  }
+  if (currentMinutes >= win.startMinutes) {
+    return dayStart + MS_PER_DAY + win.endMinutes * 60 * 1000;
+  }
+  return dayStart + win.endMinutes * 60 * 1000;
+}
+
+/**
+ * Compute the next scheduled run timestamp (ms), deferring it to the end of
+ * `quietHours` if the scheduled time falls inside quiet hours.
+ */
+export function nextAllowedRun(
+  schedule: Schedule,
+  nowMs: number,
+  quietHours?: QuietHoursPolicy,
+): number {
+  const candidate = nextRun(schedule, nowMs);
+  return quietHours ? nextAllowedWindowStart(quietHours, candidate) : candidate;
+}
+
 export interface LastRunStore {
   read(): Promise<number | null>;
   write(timestampMs: number): Promise<void>;
@@ -172,6 +221,8 @@ export interface SchedulerOptions {
   clock?: SchedulerClock;
   lastRunStore: LastRunStore;
   digestStore?: DigestDeliveryStore;
+  /** Optional quiet-hours policy; due digest runs during quiet hours are deferred until the allowed window. */
+  quietHours?: QuietHoursPolicy;
 }
 
 export interface Scheduler {
@@ -185,15 +236,18 @@ export function createScheduler(options: SchedulerOptions): Scheduler {
       ? parseSchedule(options.schedule)
       : options.schedule;
   const clock = options.clock ?? systemClock;
-  const { run, lastRunStore } = options;
+  const { run, lastRunStore, quietHours } = options;
 
   let timer: unknown = null;
   let stopped = true;
   let chain = Promise.resolve();
 
-  const scheduleNext = () => {
+  const scheduleNext = (deferredAtMs?: number) => {
     const now = clock.now();
-    const next = nextRun(schedule, now);
+    const next =
+      deferredAtMs !== undefined && quietHours
+        ? nextAllowedWindowStart(quietHours, deferredAtMs)
+        : nextAllowedRun(schedule, now, quietHours);
     const delay = Math.max(0, next - now);
     timer = clock.setTimeout(() => {
       void tick(true);
@@ -205,6 +259,7 @@ export function createScheduler(options: SchedulerOptions): Scheduler {
   const tick = async (atBoundary: boolean) => {
     if (stopped) return;
     timer = null;
+    let deferredAtMs: number | undefined;
     try {
       const now = clock.now();
       const last = await lastRunStore.read();
@@ -213,21 +268,25 @@ export function createScheduler(options: SchedulerOptions): Scheduler {
       // the next boundary instead of firing early (and then again at it).
       const shouldFire = last === null ? atBoundary : nextRun(schedule, last) <= now;
       if (shouldFire) {
-        const afterRestart = !atBoundary;
-        const context: ScheduledRunContext = {
-          afterRestart,
-          completeness: afterRestart
-            ? { complete: false, reasons: ["restart"] }
-            : { complete: true, reasons: [] },
-        };
-        await run(nextRun(schedule, last ?? now - 1), context);
-        await lastRunStore.write(now);
+        if (quietHours && isInQuietHours(quietHours, now)) {
+          deferredAtMs = now;
+        } else {
+          const afterRestart = !atBoundary;
+          const context: ScheduledRunContext = {
+            afterRestart,
+            completeness: afterRestart
+              ? { complete: false, reasons: ["restart"] }
+              : { complete: true, reasons: [] },
+          };
+          await run(nextRun(schedule, last ?? now - 1), context);
+          await lastRunStore.write(now);
+        }
       }
     } catch (err) {
       console.error("[scheduler] run failed:", err);
     } finally {
       if (!stopped) {
-        scheduleNext();
+        scheduleNext(deferredAtMs);
       }
     }
   };
