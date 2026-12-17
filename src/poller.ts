@@ -872,7 +872,13 @@ export function extractRetryAfterMs(
   let rawRetryAfter: unknown = null;
 
   if (typeof e.parameters?.retry_after === "number") {
-    rawRetryAfter = e.parameters.retry_after;
+    // Telegram flood control: an explicit retry_after above the ceiling is
+    // rejected as extreme rather than honoured (HTTP Retry-After headers below
+    // are still clamped to the ceiling).
+    const seconds = e.parameters.retry_after;
+    if (!Number.isFinite(seconds) || seconds <= 0) return null;
+    const ms = Math.ceil(seconds * 1000);
+    return ms <= maxBackoffMs ? ms : null;
   } else {
     const headers = e.response?.headers || e.headers;
     if (headers) {
