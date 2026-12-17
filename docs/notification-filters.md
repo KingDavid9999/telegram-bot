@@ -282,3 +282,20 @@ const registry = compileRouteFilters({
 });
 ```
 
+
+---
+
+## 4. Filter Dry-Run Report Over Local Archive
+
+Operators can simulate and preview the effect of proposed filter expressions and USDC amount thresholds against locally recorded historical events before altering live bot deployments.
+
+The filter dry-run report (`runFilterDryRunReport` in [`src/notifications/filter-dry-run.ts`](../src/notifications/filter-dry-run.ts)) reads events from a local event archive (`events-*.jsonl`), parses expressions using the production parser (`parseFilterExpression`), and aggregates match vs. rejection statistics grouped by reason without modifying live state or sending notifications:
+
+- **Matching counts**: Events satisfying all configured filter rules and amount thresholds.
+- **Rejection counts by reason**:
+  - `name_mismatch`: Event payload name does not match the rule's target event name.
+  - `condition_unmet`: Event matched the target name but failed the condition (e.g. `stake < 100 USDC`).
+  - `threshold_unmet`: Event failed integer USDC amount thresholds (`marketChallenge` or `squadDeposit`).
+  - `unknown_payload`: Payload is unknown, admin, or untyped.
+  - `malformed`: Event payload is corrupt or unparseable.
+- **Breakdown by event name**: Per-event-name counts of total, matched, and rejected events.
