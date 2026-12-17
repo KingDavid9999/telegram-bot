@@ -127,6 +127,19 @@ Operators can export a redacted incident bundle containing queue metadata and st
 ```bash
 npx tsx src/dlq-cli.ts bundle --file data/dead-letter.json --out /tmp/dlq-incident.json
 ```
+## Resumable Operator Recovery (`src/dlq-cli.ts`)
+
+Operators can run bounded, interruptible dead-letter recovery using a persisted checkpoint:
+
+```bash
+# Dry-run recovery plan (no disk writes)
+npx tsx src/dlq-cli.ts recover --file data/dead-letter.json --source market --limit 10
+
+# Execute bounded recovery and persist a checkpoint
+npx tsx src/dlq-cli.ts recover --file data/dead-letter.json --source market --limit 10 --yes
+```
+
+If interrupted (by `--limit`, `AbortSignal`, or process exit), the checkpoint stores a bounded list of acknowledged entry IDs (`DEAD_LETTER_CHECKPOINT_MAX_IDS = 500`) so subsequent runs resume without reprocessing already-acknowledged entries.
 
 ## Operator Inspection with `jq`
 
