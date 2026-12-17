@@ -420,6 +420,7 @@ The metrics registry tracks:
 | `mimir_bot_max_notification_age_ms` | gauge | Maximum observed end-to-end notification age (ms) across confirmed sends |
 
 > **Note:** Missing ledger close times increment `mimir_bot_notification_age_missing_ledger_time_total` without incrementing `mimir_bot_notification_age_samples_total` or overwriting `mimir_bot_last_notification_age_ms`, distinguishing absent chain timestamps from `0` ms delivery lag.
+| `mimir_bot_pending_delivery_queue_age_seconds` | histogram | Age in seconds of pending deliveries in queue, partitioned by stable `destination` class (`channel`, `group`, `dm`, `dead_letter`) with fixed finite buckets (`1`, `5`, `15`, `30`, `60`, `300`, `900`, `3600`, `+Inf`); never uses chat IDs or event IDs as labels |
 
 ```bash
 METRICS_PORT=9090  # in .env or environment
