@@ -38,6 +38,7 @@ import {
 } from "./digest-grouping.js";
 import { confidenceIndicator } from "./confidence.js";
 import { sanitizeUserText } from "./sanitize.js";
+import { formatEventHtml } from "./html.js";
 import { settlementLines } from "./settlement.js";
 import { formatSquadResolution, renderSquadResolution } from "./squad-resolution.js";
 import type { StellarConfig, TelegramRoute } from "../config.js";
@@ -811,8 +812,8 @@ function plainHeadline(
     case "claim_created": {
       const icon = iconForCategory(p.category);
       const cat = clip(sanitizeUserText(p.category));
-      const formattedCategory = cat ? `${icon} ${cat}` : icon;
-      return plain.claimCreated(p.claimId, formattedCategory, plainWho(p.creator));
+      // The icon always accompanies category text, so meaning never rests on emoji alone.
+      return plain.claimCreated(p.claimId, `${icon} ${cat || "uncategorized"}`, plainWho(p.creator));
     }
 
     case "claim_challenged":
@@ -1067,4 +1068,50 @@ export function previewMessage(config: StellarConfig & { linkPreviewMarket?: boo
   };
   const formatted = formatEvent({ ...config, channelPreviewMode: false }, sampleEvent) ?? "";
   return `${messages.notificationMd.channelPreviewMarket}\n${settingsLine}\n\n${formatted}`;
+}
+
+// ── Accessible export contract (#921) ─────────────────────────────────────────
+
+/** Format selector for {@link formatNotificationExport}. */
+export type NotificationExportFormat = "plain" | "html";
+
+/** Options for {@link formatNotificationExport}. */
+export interface NotificationExportOptions {
+  /**
+   * `"plain"` (default) returns the image-free, text-only rendering via
+   * {@link formatPlainTextEvent}; `"html"` returns the HTML rendering via
+   * `formatEventHtml`.
+   */
+  format?: NotificationExportFormat;
+}
+
+/**
+ * Canonical accessible-export entry point for a decoded event.
+ *
+ * Contract — every returned non-null string carries, as text:
+ *   • market identity (claim/squad id and event name),
+ *   • action (challenged / resolved / settled / deposited / …),
+ *   • amount (USDC value with unit, when the event has one),
+ *   • outcome (winner side, resolution result, or equivalent).
+ *
+ * Emoji or color is never the sole carrier of any of those: the plaintext path
+ * emits no emoji at all for the plaintext renderer, and every emoji that does
+ * appear in the HTML path is accompanied by a text label on the same line.
+ *
+ * Returns `null` when the event is filtered out or has no notification summary.
+ */
+export function formatNotificationExport(
+  config: StellarConfig & {
+    channelPreviewMode?: boolean;
+    notificationCategories?: readonly string[];
+    highlightThresholds?: HighlightThresholds;
+    nowMs?: number;
+  },
+  event: DecodedEvent,
+  options: NotificationExportOptions = {},
+): string | null {
+  if ((options.format ?? "plain") === "html") {
+    return formatEventHtml(config, event);
+  }
+  return formatPlainTextEvent(config, event);
 }

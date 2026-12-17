@@ -24,6 +24,7 @@ import {
   eventExplorerUrl,
   eventAllowedByCategory,
   eventTxHash,
+  formatPlainTextEvent,
   safeErrorMessage,
   isolateAmount,
   TELEGRAM_MAX_MESSAGE_LENGTH,
@@ -223,11 +224,29 @@ function headlineHtml(messages: Messages, event: DecodedEvent): string | null {
 /**
  * Fallback message formatted in Telegram HTML when formatting throws.
  */
+/** Options for {@link formatFallbackEventHtml}. */
+export interface FallbackHtmlOptions {
+  /**
+   * When true, the fallback is returned as plain text (via
+   * {@link formatPlainTextEvent}) instead of HTML. Image-free or
+   * accessibility-focused consumers set this so a rendering failure never
+   * deprives the recipient of a text rendering.
+   */
+  accessibleFallback?: boolean;
+}
+
 export function formatFallbackEventHtml(
   config: StellarConfig & RouteLocaleConfig,
   event: DecodedEvent,
   reason = "malformed payload",
+  options: FallbackHtmlOptions = {},
 ): string {
+  if (options.accessibleFallback) {
+    return (
+      formatPlainTextEvent(config, event) ??
+      `Mimir event (${event.source ?? "unknown"}) — ledger ${event.ledger ?? "unknown"} (${safeErrorMessage(reason)})`
+    );
+  }
   const source = escapeHtml(event.source ?? "unknown");
   const contract = escapeHtml(shortAddress(event.contractId ?? "unknown"));
   const ledger = escapeHtml(String(event.ledger ?? "unknown"));
