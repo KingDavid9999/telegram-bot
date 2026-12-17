@@ -27,6 +27,7 @@ import {
   type TelegramRoute,
 } from "../config.js";
 import { DEFAULT_MAX_LEN, redactText } from "../redact.js";
+import { normalizeCategory } from "../stellar/category.js";
 import type { ContractSource } from "../stellar/decode.js";
 import {
   isTimeoutError,
@@ -71,6 +72,8 @@ export interface SendExtra {
   replyToMessageId?: number | undefined;
   /** Decoded contract event name used to apply silent-notification policy. */
   eventName?: string | undefined;
+  /** Optional claim/event category used to resolve forum topic overrides. */
+  category?: string | undefined;
   /**
    * Optional callback invoked when the send timed out before Telegram
    * responded. The notification may or may not have been accepted — this is an
@@ -824,6 +827,41 @@ export function createSendLimiter(options?: SendLimiterOptions): SendLimiter {
   return { run, shutdown, stats };
 }
 
+/**
+ * Resolve the Telegram forum topic (`message_thread_id`) for a notification.
+ *
+ * Precedence:
+ * 1. Explicit category override in `config.categoryForumTopics` (matched case-insensitively
+ *    via `normalizeCategory`). A `null` override disables topic routing for that
+ *    category and returns `undefined` instead of falling back to the default topic.
+ * 2. `config.defaultForumTopicId` when the category is unmatched or absent.
+ * 3. `undefined` (unthreaded) when neither applies.
+ */
+export function resolveForumTopicId(
+  config: Partial<Pick<BotConfig, "defaultForumTopicId" | "categoryForumTopics">>,
+  category?: string,
+): number | undefined {
+  if (typeof category === "string" && category.trim() !== "" && config.categoryForumTopics) {
+    const targetKey = normalizeCategory(category);
+    if (targetKey) {
+      if (Object.prototype.hasOwnProperty.call(config.categoryForumTopics, targetKey)) {
+        const direct = config.categoryForumTopics[targetKey];
+        if (direct === null) return undefined;
+        if (typeof direct === "number" && Number.isInteger(direct) && direct >= 1) return direct;
+      }
+      for (const [rawKey, value] of Object.entries(config.categoryForumTopics)) {
+        if (normalizeCategory(rawKey) === targetKey) {
+          if (value === null) return undefined;
+          if (typeof value === "number" && Number.isInteger(value) && value >= 1) return value;
+        }
+      }
+    }
+  }
+
+  const def = config.defaultForumTopicId;
+  return typeof def === "number" && Number.isInteger(def) && def >= 1 ? def : undefined;
+}
+
 // ── createNotifier ───────────────────────────────────────────────────────────
 
 /**
@@ -865,7 +903,14 @@ export function createNotifier(
     Partial<
       Pick<
         BotConfig,
-        "chatIds" | "linkPreviewMarket" | "linkPreviewSquad" | "silentEvents" | "routes" | "routeCooldownMs"
+        | "chatIds"
+        | "linkPreviewMarket"
+        | "linkPreviewSquad"
+        | "silentEvents"
+        | "routes"
+        | "routeCooldownMs"
+        | "defaultForumTopicId"
+        | "categoryForumTopics"
       >
     >,
   options?: NotifierOptions,
@@ -1046,7 +1091,17 @@ export function createNotifier(
     const rawDestinations: readonly NotificationDestination[] =
       extra?.destinations && extra.destinations.length > 0
         ? extra.destinations
-        : [{ chatId: defaultChatId, topicId: extra?.topicId ?? routeMap.get(defaultChatId)?.topicId }];
+        : [
+            {
+              chatId: defaultChatId,
+              // Precedence: explicit per-send topic, then a verified route topic,
+              // then the category override / default forum topic.
+              topicId:
+                extra?.topicId ??
+                routeMap.get(defaultChatId)?.topicId ??
+                resolveForumTopicId(config, extra?.category),
+            },
+          ];
 
     // Deduplicate destinations by (chatId, topicId) while preserving order.
     const seen = new Set<string>();
