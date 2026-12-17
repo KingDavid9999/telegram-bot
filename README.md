@@ -138,6 +138,7 @@ looks healthy but notifies nobody.
 | `npm run cursor -- inspect` | Inspects the validated cursor file and prints its schema metadata and SHA-256 CAS digest without exposing cursor values |
 | `npm run cursor -- backup` | Backs up the validated cursor file without contacting Stellar or Telegram (supports `--if-match DIGEST`) |
 | `npm run cursor -- restore --from PATH` | Restores a validated backup while holding the poller lock and enforcing compare-and-swap checks (`--if-match DIGEST`, `--expected-source-digest DIGEST`); replacing an existing cursor requires `--force` |
+| `npm run cursor -- migrate` | Binds legacy cursor targets to the current network and contract fingerprints while holding the poller lock; resetting mismatched targets requires `--force` |
 
 `/start`, `/help`, and Telegram's command menu are generated from the same
 command metadata used to register handlers. Without `OPERATOR_TELEGRAM_USER_ID`,
@@ -224,6 +225,8 @@ npm run cursor -- backup --out /safe-storage/cursor-before-deploy.json
 npm run cursor -- restore --from /safe-storage/cursor-before-deploy.json --force
 npm run cursor -- history
 npm run cursor -- check --archive ./data/archive
+npm run cursor -- migrate
+npm run cursor -- migrate --force
 ```
 
 Restore validates and normalizes the backup to the current version-1 cursor
@@ -275,6 +278,16 @@ error findings (warnings allowed), `1` means at least one error finding or an
 unreadable cursor/archive. The cursor file does not record a network, so
 network identity is out of scope; point the check at the archive captured for
 the same deployment.
+Each persisted cursor target is bound to a SHA-256 fingerprint of
+`STELLAR_NETWORK_PASSPHRASE` and its contract id (`MARKET_CONTRACT_ID` /
+`SQUAD_CONTRACT_ID`). On startup, the poller detects a changed network or
+contract fingerprint and cold-starts the mismatched target instead of silently
+reusing an incompatible cursor. Legacy cursor files without fingerprints are
+bound automatically on startup, or explicitly offline with `npm run cursor -- migrate`
+(pass `--force` to reset targets whose fingerprint already points to a different
+network or contract). When `MARKET_CONTRACT_ID` and `SQUAD_CONTRACT_ID` are set,
+`restore` also rejects backups with mismatched target fingerprints unless `--force`
+is passed.
 
 Keep backups on persistent storage separate from the deployment's writable
 cursor when possible. On Railway, a one-off command must use the same attached

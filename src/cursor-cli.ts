@@ -16,11 +16,13 @@ import {
   formatCursorConsistencyReport,
   type CursorConsistencyReport,
 } from "./cursor-consistency.js";
+import { NETWORK_PASSPHRASES } from "./config.js";
 import { acquireInstanceLock } from "./instanceLock.js";
 import { readArchive } from "./stellar/archive.js";
 import {
   appendCursorRecoveryHistory,
   checkCursorCas,
+  computeCursorTargetFingerprint,
   cursorDigest,
   parseAndMigrateCursorFile,
   snapshotCursorPositions,
@@ -29,7 +31,7 @@ import {
 } from "./poller.js";
 
 export const CURSOR_USAGE =
-  "usage: npm run cursor -- <inspect|backup|restore|history|preview|check> [--file PATH] [--out PATH|--from PATH] " +
+  "usage: npm run cursor -- <inspect|backup|restore|history|preview|check|migrate> [--file PATH] [--out PATH|--from PATH] " +
   "[--if-match DIGEST] [--expected-source-digest DIGEST] [--to LEDGER] [--target NAME] " +
   "[--retained-start LEDGER --retained-end LEDGER] [--archive PATH] [--market-contract ID] [--squad-contract ID] " +
   "[--force] [--json]";
@@ -65,6 +67,18 @@ export interface InspectCursorResult {
   targets: number;
 }
 
+export interface TargetFingerprintConfig {
+  networkPassphrase: string;
+  marketContractId: string;
+  squadContractId: string;
+}
+
+export interface MigrateCursorOptions extends TargetFingerprintConfig {
+  cursorFile: string;
+  lockFile: string;
+  force?: boolean;
+}
+
 export interface BackupCursorOptions {
   cursorFile: string;
   backupFile: string;
@@ -82,6 +96,8 @@ export interface BackupCursorResult {
 
 export interface RestoreCursorOptions extends BackupCursorOptions {
   lockFile: string;
+  /** Configured network/contracts; binds or checks per-target fingerprints on restore. */
+  targets?: TargetFingerprintConfig;
   /**
    * Optional CAS digest of the live cursor file (`null` requires the live
    * cursor file to be absent).
@@ -264,6 +280,15 @@ export async function backupCursor(options: BackupCursorOptions): Promise<Backup
   return { status: "backed_up", version, targets, digest };
 }
 
+function expectedFingerprints(
+  config: TargetFingerprintConfig,
+): Record<string, string> {
+  return {
+    market: computeCursorTargetFingerprint(config.networkPassphrase, config.marketContractId),
+    squad: computeCursorTargetFingerprint(config.networkPassphrase, config.squadContractId),
+  };
+}
+
 function validateBackupOwnership(
   backup: ReturnType<typeof parseAndMigrateCursorFile>["file"],
   liveRaw: string | null,
@@ -374,6 +399,28 @@ export async function restoreCursor(options: RestoreCursorOptions): Promise<Rest
     }
 
     validateBackupOwnership(parsed.file, liveRawBefore, options);
+    if (options.targets) {
+      const expected = expectedFingerprints(options.targets);
+      for (const [source, entry] of Object.entries(parsed.file.targets)) {
+        const expectedFp = expected[source];
+        if (!expectedFp) continue;
+        if (entry.fingerprint !== undefined && entry.fingerprint !== expectedFp) {
+          if (!options.force) {
+            throw new Error(
+              `backup target ${source} is bound to a different network or contract fingerprint; ` +
+                `pass --force to reset incompatible targets`,
+            );
+          }
+          parsed.file.targets[source] = {
+            cursor: null,
+            lastEventLedger: null,
+            fingerprint: expectedFp,
+          };
+        } else if (entry.fingerprint === undefined) {
+          entry.fingerprint = expectedFp;
+        }
+      }
+    }
     let before: Record<string, CursorRecoveryPosition> = {};
     let priorHistory: CursorRecoveryRecord[] = parsed.file.recoveryHistory ?? [];
     if (liveRawBefore !== null) {
@@ -446,6 +493,61 @@ export async function restoreCursor(options: RestoreCursorOptions): Promise<Rest
       digest,
       previousDigest: liveDigestBefore,
     };
+  } finally {
+    await lock.release();
+  }
+}
+
+/**
+ * Explicitly migrate a persisted cursor file to the configured network and
+ * contract fingerprints while holding the poller's exclusive lock.
+ *
+ * Legacy targets without a fingerprint are bound in-place, preserving their
+ * cursor position. Targets bound to a different fingerprint are rejected
+ * unless `force` is true, in which case they are reset to a cold start.
+ */
+export async function migrateCursor(options: MigrateCursorOptions): Promise<{
+  bound: number;
+  reset: number;
+}> {
+  const lock = await acquireInstanceLock(options.lockFile);
+  try {
+    const raw = await readFile(options.cursorFile, "utf8");
+    const parsed = validateCursor(raw);
+    const expected = expectedFingerprints(options);
+    let bound = 0;
+    let reset = 0;
+
+    for (const [source, entry] of Object.entries(parsed.file.targets)) {
+      const expectedFp = expected[source];
+      if (!expectedFp) continue;
+      if (entry.fingerprint === undefined) {
+        entry.fingerprint = expectedFp;
+        bound += 1;
+      } else if (entry.fingerprint !== expectedFp) {
+        if (!options.force) {
+          throw new Error(
+            `cursor target ${source} is bound to a different network or contract fingerprint; ` +
+              `pass --force to reset incompatible targets`,
+          );
+        }
+        parsed.file.targets[source] = {
+          cursor: null,
+          lastEventLedger: null,
+          fingerprint: expectedFp,
+        };
+        reset += 1;
+      }
+    }
+
+    parsed.file.updatedAt = new Date().toISOString();
+    const normalized = `${JSON.stringify(parsed.file, null, 2)}\n`;
+    await writeAtomic(options.cursorFile, normalized, true);
+    console.log(
+      `[cursor] migrated schema=v${parsed.file.version} bound=${bound} reset=${reset} ` +
+        `at ${options.cursorFile}`,
+    );
+    return { bound, reset };
   } finally {
     await lock.release();
   }
@@ -713,7 +815,8 @@ export async function runCursorCli(options: RunCursorCliOptions = {}): Promise<{
     action !== "restore" &&
     action !== "history" &&
     action !== "preview" &&
-    action !== "check"
+    action !== "check" &&
+    action !== "migrate"
   ) {
     errOut(`[cursor] ${CURSOR_USAGE}`);
     return { exitCode: 1 };
@@ -811,6 +914,24 @@ export async function runCursorCli(options: RunCursorCliOptions = {}): Promise<{
       return { exitCode: 0 };
     }
 
+    if (action === "migrate") {
+      const targets = resolveTargetConfigFromEnv();
+      if (!targets) {
+        throw new Error("migrate requires MARKET_CONTRACT_ID and SQUAD_CONTRACT_ID");
+      }
+      const lockFile = resolvePath(process.env.INSTANCE_LOCK_FILE ?? "./data/poller.lock");
+      const result = await migrateCursor({
+        cursorFile,
+        lockFile,
+        force: parsedOptions.force,
+        ...targets,
+      });
+      if (parsedOptions.json) {
+        out(JSON.stringify({ file: cursorFile, ...result }, null, 2));
+      }
+      return { exitCode: 0 };
+    }
+
     if (!parsedOptions.from) throw new Error("restore requires --from PATH");
     const backupFile = resolvePath(parsedOptions.from);
     const lockFile = resolvePath(process.env.INSTANCE_LOCK_FILE ?? "./data/poller.lock");
@@ -827,6 +948,7 @@ export async function runCursorCli(options: RunCursorCliOptions = {}): Promise<{
       force: parsedOptions.force,
       expectedLiveDigest,
       expectedSourceDigest: parsedOptions.expectedSourceDigest,
+      targets: resolveTargetConfigFromEnv(),
     });
     if (parsedOptions.json) {
       out(JSON.stringify({ file: cursorFile, backupFile, ...result }, null, 2));
@@ -857,6 +979,22 @@ export async function runCursorCli(options: RunCursorCliOptions = {}): Promise<{
     errOut(`[cursor] ${message.replace(/\s+/g, " ").slice(0, 300)}`);
     return { exitCode: 1 };
   }
+}
+
+function resolveTargetConfigFromEnv(): TargetFingerprintConfig | undefined {
+  const marketContractId = process.env.MARKET_CONTRACT_ID?.trim();
+  const squadContractId = process.env.SQUAD_CONTRACT_ID?.trim();
+  if (!marketContractId || !squadContractId) return undefined;
+
+  const network = process.env.STELLAR_NETWORK?.trim().toLowerCase();
+  const defaultPassphrase =
+    network === "mainnet" || network === "futurenet" || network === "testnet"
+      ? NETWORK_PASSPHRASES[network]
+      : NETWORK_PASSPHRASES.testnet;
+  const networkPassphrase =
+    process.env.STELLAR_NETWORK_PASSPHRASE?.trim() || defaultPassphrase;
+
+  return { networkPassphrase, marketContractId, squadContractId };
 }
 
 async function main(): Promise<void> {
