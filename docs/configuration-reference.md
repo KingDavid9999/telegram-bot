@@ -80,6 +80,16 @@ Digest batching is configured per destination (chat or channel) so that non-crit
 - **Critical notifications are never delayed.** Events that are classified as critical (for example, those affecting funded state or requiring immediate attention) are dispatched immediately to their destination regardless of any digest schedule. Only non-critical notifications are grouped into digests.
 - Digest delivery is best-effort: the bot does not claim exactly-once delivery. If a digest flush fails, it is logged and retried on the next scheduled window.
 
+### Shareable Archive Privacy Review
+Shareable event archives (JSONL captures produced by the archive helpers) can be checked before they leave the operator's machine. The privacy review mode scans an archive file and produces a deterministic findings report. It is fully offline: it performs no network calls to Telegram, Stellar RPC, or Horizon, and it never modifies the archive.
+
+- **Detected findings**:
+  - `private_chat_id`: Telegram private chat identifiers (numeric IDs that are positive, i.e. user-scoped rather than group/channel IDs, and `@username`-style handles found under chat-identifying keys).
+  - `secret_value`: secret-shaped values, such as Telegram bot tokens (`<digits>:<35 chars>`), `S...` Stellar secret seeds, and values under secret-named keys (`token`, `secret`, `password`, `api_key`, `private_key`, etc.).
+- **Output**: findings are sorted by line number, then kind, then column, so repeated runs over the same input produce byte-identical reports. Each finding records the line, JSON path, kind, and a redacted preview; raw secret or chat values are never printed in the report.
+- **Failure handling**: malformed JSONL lines are reported as `parse_error` findings rather than aborting the scan.
+- **Usage**: run the review on an archive path before sharing it. A non-empty findings list means the archive should be scrubbed before distribution.
+
 ### Health Reporting
 - `HEALTH_HOST` & `HEALTH_PORT`: Binds a local HTTP endpoint for health probes (e.g., Kubernetes liveness probes). Set port to 0 to disable.
 - `HEALTH_STALE_MS`: Marks the health endpoint as degraded if no successful poll completes within this window (e.g., 90000ms).
