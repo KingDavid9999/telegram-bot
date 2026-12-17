@@ -11,6 +11,7 @@ const PUBLIC_LINES = [
   "/start — What this bot does",
   "/help — Show help",
   "/about — About this bot",
+  "/menu — Show navigation menu",
   "/status — Last\\-seen ledger and watched contracts",
   "/contracts — Contract ids and explorer links",
   "/health — Health assessment and operational readiness",
@@ -18,9 +19,9 @@ const PUBLIC_LINES = [
   "/categories — Observed claim categories and counts",
 ];
 const ALL_LINES = [
-  ...PUBLIC_LINES.slice(0, 4),
+  ...PUBLIC_LINES.slice(0, 5),
   "/audit — Operator only: audit report \\(redacted, bounded\\)",
-  ...PUBLIC_LINES.slice(4),
+  ...PUBLIC_LINES.slice(5),
   "/pause — Operator only: pause new scans",
   "/resume — Operator only: resume polling now",
 ];
@@ -54,7 +55,7 @@ for (const operatorId of [null, "42"]) {
       assert.ok(handlers.has(command), `${command} has a handler`);
       assert.ok(description.length >= 1 && description.length <= 256);
     }
-    assert.equal(handlers.size, 13, "disabled operator handlers still enforce authorization");
+    assert.equal(handlers.size, 14, "disabled operator handlers still enforce authorization");
   });
 }
 
