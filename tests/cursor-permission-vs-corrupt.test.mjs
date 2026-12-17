@@ -98,7 +98,7 @@ test("poller preserves cursor file on directory permission failure and surfaces 
     assert.equal(await readFile(cursorFile, "utf8"), validBody);
   } finally {
     await chmod(cursorDir, 0o755).catch(() => {});
-    await rm(root, { recursive: true, force: true });
+    await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });
 
@@ -137,7 +137,7 @@ test("poller distinguishes corrupt JSON (CURSOR_CORRUPT_JSON) from operational I
     assert.equal(corruptStatus.cursorLoadError?.kind, "corrupt");
     assert.equal(corruptStatus.cursorLoadError?.code, "CURSOR_CORRUPT_JSON");
   } finally {
-    await rm(root, { recursive: true, force: true });
+    await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });
 
@@ -190,6 +190,6 @@ test("cursor-cli differentiates permission failures from corrupt JSON and preser
     );
   } finally {
     await chmod(protectedDir, 0o755).catch(() => {});
-    await rm(root, { recursive: true, force: true });
+    await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });
