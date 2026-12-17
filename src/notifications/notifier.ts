@@ -36,7 +36,7 @@ import {
   type ExplorerKeyboard,
 } from "./format.js";
 import { DEFAULT_SILENT_EVENTS, isSilent } from "./priority.js";
-import type { SendJournal } from "./send-journal.js";
+import { retryDelayMs, type SendJournal } from "./send-journal.js";
 
 // Re-export isTimeoutError so callers that only import from notifier.ts
 // can classify timeout errors without also depending on format.ts directly.
@@ -862,6 +862,45 @@ export function resolveForumTopicId(
   return typeof def === "number" && Number.isInteger(def) && def >= 1 ? def : undefined;
 }
 
+// ── NotifierOptions ──────────────────────────────────────────────────────────
+
+const DEFAULT_NOTIFIER_INITIAL_BACKOFF_MS = 1_000;
+const DEFAULT_NOTIFIER_MAX_BACKOFF_MS = 60_000;
+
+/**
+ * Optional persistent retry scheduling for {@link createNotifier}.
+ *
+ * When configured, failed sends persist their next eligible attempt timestamp
+ * (`nextAttemptAt`) to the send journal, and a restarted notifier hydrates
+ * pending timestamps before sending so pending deliveries honour their
+ * remaining backoff instead of bursting immediately on restart.
+ */
+export interface NotifierRetryOptions {
+  journal: SendJournal;
+  /** Clock used to compute and evaluate `nextAttemptAt` (defaults to `Date.now`). */
+  now?: () => number;
+  /** Sleep function used to wait until a persisted `nextAttemptAt` (defaults to `setTimeout`). */
+  sleep?: (ms: number) => Promise<void>;
+  /** Initial backoff in ms when a failure has no `retry_after` hint (default: 1000). */
+  initialBackoffMs?: number;
+  /** Maximum backoff cap in ms (default: 60_000). */
+  maxBackoffMs?: number;
+}
+
+/** Optional extensions for {@link createNotifier}. */
+export interface NotifierOptions {
+  retry?: NotifierRetryOptions | undefined;
+}
+
+function extractRetryAfterMs(err: unknown): number | null {
+  if (!err || typeof err !== "object") return null;
+  const params = (err as { parameters?: { retry_after?: unknown } }).parameters;
+  if (params && typeof params.retry_after === "number" && Number.isFinite(params.retry_after) && params.retry_after > 0) {
+    return Math.ceil(params.retry_after * 1_000);
+  }
+  return null;
+}
+
 // ── createNotifier ───────────────────────────────────────────────────────────
 
 /**
@@ -918,6 +957,62 @@ export function createNotifier(
   const migrations = new Map<string, string>();
   const secrets = typeof config.botToken === "string" ? [config.botToken] : [];
   const sendJournal = options?.sendJournal;
+  const retry = options?.retry;
+  const retryNow = retry?.now ?? Date.now;
+  const retrySleep = retry?.sleep ?? defaultSleep;
+  const initialBackoffMs = Math.max(0, retry?.initialBackoffMs ?? DEFAULT_NOTIFIER_INITIAL_BACKOFF_MS);
+  const maxBackoffMs = Math.max(initialBackoffMs, retry?.maxBackoffMs ?? DEFAULT_NOTIFIER_MAX_BACKOFF_MS);
+  const scheduledRetries = new Map<string, { nextAttemptAt: number; attempts: number }>();
+  let retryStateLoaded = false;
+
+  async function ensureRetryStateLoaded(): Promise<void> {
+    if (!retry || retryStateLoaded) return;
+    retryStateLoaded = true;
+    try {
+      for (const entry of await retry.journal.loadPending()) {
+        if (typeof entry.nextAttemptAt === "number" && Number.isFinite(entry.nextAttemptAt)) {
+          scheduledRetries.set(entry.id, {
+            nextAttemptAt: entry.nextAttemptAt,
+            attempts: typeof entry.attempts === "number" && Number.isFinite(entry.attempts) ? entry.attempts : 1,
+          });
+        }
+      }
+    } catch (err) {
+      console.warn(`[notifier] failed to load persisted retry schedule: ${safeErrorMessage(err, secrets)}`);
+    }
+  }
+
+  async function recordRetryFailure(eventId: string | undefined, err: unknown): Promise<void> {
+    if (!retry || !eventId) return;
+    const prevAttempts = scheduledRetries.get(eventId)?.attempts ?? 0;
+    const retryAfterMs = extractRetryAfterMs(err);
+    const delayMs =
+      retryAfterMs !== null
+        ? retryAfterMs
+        : Math.min(initialBackoffMs * 2 ** prevAttempts, maxBackoffMs);
+    const nextAttemptAt = retryNow() + delayMs;
+    const attempts = prevAttempts + 1;
+    scheduledRetries.set(eventId, { nextAttemptAt, attempts });
+    try {
+      await retry.journal.recordRetry(eventId, nextAttemptAt, attempts);
+    } catch (journalErr) {
+      console.warn(
+        `[notifier] failed to persist retry schedule for ${eventId}: ${safeErrorMessage(journalErr, secrets)}`,
+      );
+    }
+  }
+
+  async function clearRetrySuccess(eventId: string | undefined): Promise<void> {
+    if (!retry || !eventId || !scheduledRetries.has(eventId)) return;
+    scheduledRetries.delete(eventId);
+    try {
+      await retry.journal.recordDone(eventId);
+    } catch (journalErr) {
+      console.warn(
+        `[notifier] failed to clear retry schedule for ${eventId}: ${safeErrorMessage(journalErr, secrets)}`,
+      );
+    }
+  }
   const now = options?.now ?? Date.now;
   const cooldownMs = options?.cooldownMs ?? config.routeCooldownMs ?? DEFAULT_ROUTE_COOLDOWN_MS;
   const cooldowns = options?.cooldowns ?? createRouteCooldownTracker(cooldownMs, now);
@@ -1114,6 +1209,16 @@ export function createNotifier(
     }
 
     const eventId = extra?.eventRef?.eventId;
+    const retryEventId = typeof eventId === "string" && eventId.length > 0 ? eventId : undefined;
+    if (retry && retryEventId) {
+      // Honour a persisted retry schedule (possibly from before a restart) instead of bursting.
+      await ensureRetryStateLoaded();
+      const scheduled = scheduledRetries.get(retryEventId);
+      if (scheduled) {
+        const waitMs = retryDelayMs(scheduled.nextAttemptAt, retryNow());
+        if (waitMs > 0) await retrySleep(waitMs);
+      }
+    }
     if (sendJournal && extra?.recoverOnly && eventId) {
       const pending = await sendJournal.loadPendingForEvent(eventId);
       const pendingKeys = new Set(
@@ -1216,7 +1321,11 @@ export function createNotifier(
         if (firstError === undefined) firstError = err;
       }
     }
-    if (firstError !== undefined) throw firstError;
+    if (firstError !== undefined) {
+      await recordRetryFailure(retryEventId, firstError);
+      throw firstError;
+    }
+    await clearRetrySuccess(retryEventId);
   };
 
   return Object.assign(notify, {

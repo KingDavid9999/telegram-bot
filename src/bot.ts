@@ -432,6 +432,7 @@ export {
   type PermanentSendErrorReason,
   SendLimiterClosedError,
   type Notifier,
+  type NotifierRetryOptions,
   type SendExtra,
   type SendLimiter,
   type SendLimiterOptions,

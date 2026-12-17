@@ -42,7 +42,7 @@ export interface JournalDestination {
 }
 
 export interface JournalEntry {
-  kind: "intent" | "done" | "error" | "timeout";
+  kind: "intent" | "retry" | "done" | "error" | "timeout";
   id: string;
   source: string;
   ledger: number;
@@ -68,6 +68,14 @@ export interface JournalEntry {
    * Never contains bot tokens or raw chat ids.
    */
   timeoutReason?: string;
+  /**
+   * Epoch milliseconds when the next retry attempt is eligible.
+   * Stored with pending deliveries so a restart honours remaining backoff
+   * instead of immediately bursting retries.
+   */
+  nextAttemptAt?: number;
+  /** Number of failed delivery attempts recorded for this pending delivery. */
+  attempts?: number;
 }
 
 export type OrphanReason = "removed_route" | "network_changed";
@@ -125,6 +133,8 @@ export interface SendJournal {
     textHash?: string;
     networkPassphrase?: string;
     at: number;
+    nextAttemptAt?: number;
+    attempts?: number;
   }): Promise<void>;
   recordDone(
     id: string,
@@ -155,8 +165,19 @@ export interface SendJournal {
    * and must not claim exactly-once delivery.
    */
   loadUnknownOutcomes(): Promise<JournalEntry[]>;
+  /**
+   * Persist the next eligible retry time for a pending delivery (all of the
+   * event's pending destinations) so a restart does not immediately burst retries.
+   */
+  recordRetry(id: string, nextAttemptAt: number, attempts?: number): Promise<void>;
   /** Intents with no matching done or error: notifications/destinations that may have been sent. */
   loadPending(): Promise<JournalEntry[]>;
+  /**
+   * Pending deliveries whose `nextAttemptAt` is absent or `<= asOf`
+   * (defaults to the journal clock). Entries scheduled in the future are
+   * excluded until their retry time arrives.
+   */
+  loadDue(asOf?: number): Promise<JournalEntry[]>;
   /** Unfinished destination intents for a specific event id. */
   loadPendingForEvent(id: string): Promise<JournalEntry[]>;
   /** Partition pending entries into valid vs orphaned (removed route / changed network). */
@@ -174,6 +195,24 @@ export interface SendJournal {
   ): Promise<OrphanRecoveryResult>;
   compact(): Promise<void>;
   stats(): Promise<SendJournalStats>;
+}
+
+/**
+ * Remaining wait time in milliseconds until `nextAttemptAt` is due.
+ * Returns `0` when `nextAttemptAt` is absent, non-finite, or already due.
+ */
+export function retryDelayMs(
+  nextAttemptAt: number | undefined,
+  asOf: number = Date.now(),
+): number {
+  if (typeof nextAttemptAt !== "number" || !Number.isFinite(nextAttemptAt)) return 0;
+  if (typeof asOf !== "number" || !Number.isFinite(asOf)) return 0;
+  return Math.max(0, nextAttemptAt - asOf);
+}
+
+function normalizeNonNegativeInt(value: unknown): number | undefined {
+  if (typeof value !== "number" || !Number.isFinite(value) || value < 0) return undefined;
+  return Math.floor(value);
 }
 
 function entryKey(id: string, chatId?: string, topicId?: number): string {
@@ -269,8 +308,49 @@ export function createSendJournal(options: SendJournalOptions): SendJournal {
     textHash?: string;
     networkPassphrase?: string;
     at: number;
+    nextAttemptAt?: number;
+    attempts?: number;
   }): Promise<void> {
-    await append({ kind: "intent", ...entry });
+    const nextAttemptAt = normalizeNonNegativeInt(entry.nextAttemptAt);
+    const attempts = normalizeNonNegativeInt(entry.attempts);
+    await append({
+      kind: "intent",
+      id: entry.id,
+      source: entry.source,
+      ledger: entry.ledger,
+      eventName: entry.eventName,
+      ...(entry.chatId !== undefined ? { chatId: entry.chatId } : {}),
+      ...(entry.topicId !== undefined ? { topicId: entry.topicId } : {}),
+      ...(entry.textHash !== undefined ? { textHash: entry.textHash } : {}),
+      ...(entry.networkPassphrase !== undefined ? { networkPassphrase: entry.networkPassphrase } : {}),
+      at: entry.at,
+      ...(nextAttemptAt !== undefined ? { nextAttemptAt } : {}),
+      ...(attempts !== undefined ? { attempts } : {}),
+    });
+  }
+
+  async function recordRetry(
+    id: string,
+    nextAttemptAt: number,
+    attempts?: number,
+  ): Promise<void> {
+    const normalizedNext = normalizeNonNegativeInt(nextAttemptAt);
+    if (normalizedNext === undefined) {
+      throw new RangeError(
+        `nextAttemptAt must be a finite non-negative number, got ${String(nextAttemptAt)}`,
+      );
+    }
+    const normalizedAttempts = normalizeNonNegativeInt(attempts);
+    await append({
+      kind: "retry",
+      id,
+      source: "",
+      ledger: 0,
+      eventName: "",
+      at: now(),
+      nextAttemptAt: normalizedNext,
+      ...(normalizedAttempts !== undefined ? { attempts: normalizedAttempts } : {}),
+    });
   }
 
   async function recordDone(
@@ -325,22 +405,56 @@ export function createSendJournal(options: SendJournalOptions): SendJournal {
     }
   }
 
-  async function loadPending(): Promise<JournalEntry[]> {
-    const entries = await readLines();
+  function resolvePending(entries: readonly JournalEntry[]): JournalEntry[] {
     const done = new Set<string>();
     const errored = new Set<string>();
+    // Latest retry schedule per event id (retry lines apply to every pending destination).
+    const retries = new Map<string, { nextAttemptAt?: number; attempts?: number }>();
     for (const entry of entries) {
       if (entry.kind === "done") {
         done.add(entryKey(entry.id, entry.chatId, entry.topicId));
       }
       if (entry.kind === "error") errored.add(entry.id);
+      if (entry.kind === "retry") {
+        const prev = retries.get(entry.id) ?? {};
+        const nextAttemptAt = normalizeNonNegativeInt(entry.nextAttemptAt);
+        const attempts = normalizeNonNegativeInt(entry.attempts);
+        retries.set(entry.id, {
+          ...prev,
+          ...(nextAttemptAt !== undefined ? { nextAttemptAt } : {}),
+          ...(attempts !== undefined ? { attempts } : {}),
+        });
+      }
     }
-    return entries.filter(
-      (e) =>
-        e.kind === "intent" &&
-        !errored.has(e.id) &&
-        !done.has(entryKey(e.id, e.chatId, e.topicId)),
-    );
+    const pending = entries
+      .filter(
+        (e) =>
+          e.kind === "intent" &&
+          !errored.has(e.id) &&
+          !done.has(entryKey(e.id, e.chatId, e.topicId)),
+      )
+      .map((e) => {
+        const retry = retries.get(e.id);
+        return retry ? { ...e, ...retry } : e;
+      });
+    // A retry schedule with no intent line (journal used only for retry
+    // scheduling) is itself a pending delivery until a done/error settles it.
+    const intentIds = new Set(entries.filter((e) => e.kind === "intent").map((e) => e.id));
+    for (const [id, retry] of retries) {
+      if (intentIds.has(id) || errored.has(id) || done.has(entryKey(id))) continue;
+      const first = entries.find((e) => e.kind === "retry" && e.id === id);
+      pending.push({ kind: "intent", id, source: "", ledger: 0, eventName: "", at: first?.at ?? 0, ...retry });
+    }
+    return pending;
+  }
+
+  async function loadPending(): Promise<JournalEntry[]> {
+    return resolvePending(await readLines());
+  }
+
+  async function loadDue(asOf: number = now()): Promise<JournalEntry[]> {
+    const pending = await loadPending();
+    return pending.filter((entry) => retryDelayMs(entry.nextAttemptAt, asOf) === 0);
   }
 
   async function loadPendingForEvent(id: string): Promise<JournalEntry[]> {
@@ -498,12 +612,8 @@ export function createSendJournal(options: SendJournalOptions): SendJournal {
     }
     // A done or error line settles its intent: both intent+done can be dropped.
     // Keep unresolved intents and recent error entries (bounded to maxEntries).
-    const unresolved = entries.filter(
-      (e) =>
-        e.kind === "intent" &&
-        !errored.has(e.id) &&
-        !done.has(entryKey(e.id, e.chatId, e.topicId)),
-    );
+    // Unresolved intents carry their latest nextAttemptAt/attempts, so retry lines can be dropped.
+    const unresolved = resolvePending(entries);
     const errors = entries.filter((e) => e.kind === "error");
     const errorBudget = Math.max(0, maxEntries - unresolved.length);
     const keptErrors = errorBudget > 0 ? errors.slice(-errorBudget) : [];
@@ -539,7 +649,9 @@ export function createSendJournal(options: SendJournalOptions): SendJournal {
     recordError,
     recordTimeout,
     loadUnknownOutcomes,
+    recordRetry,
     loadPending,
+    loadDue,
     loadPendingForEvent,
     classifyPending,
     recoverOrphans,
