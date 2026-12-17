@@ -211,7 +211,8 @@ async function canonicalizePath(filePath: string): Promise<string> {
     return normalizeCase(await realpath(resolved));
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
-      throw err;
+      // Same typed diagnostics as the read/write paths (permission vs I/O).
+      throw toCursorFsDiagnostic(err, resolved, "resolving");
     }
   }
 
@@ -230,7 +231,7 @@ async function canonicalizePath(filePath: string): Promise<string> {
       return normalizeCase(path.join(realParent, ...segments));
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
-        throw err;
+        throw toCursorFsDiagnostic(err, current, "resolving");
       }
     }
   }

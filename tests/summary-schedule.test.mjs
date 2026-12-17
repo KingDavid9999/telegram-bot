@@ -128,7 +128,7 @@ test("scheduler fires at the scheduled time", async () => {
     assert.deepStrictEqual(runs, [Date.UTC(2024, 0, 1, 9, 0, 0)]);
     await scheduler.stop();
   } finally {
-    await rm(dir, { recursive: true, force: true });
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });
 
@@ -154,7 +154,7 @@ test("scheduler fires missed run once on restart", async () => {
     assert.strictEqual(runs.length, 2);
     await scheduler.stop();
   } finally {
-    await rm(dir, { recursive: true, force: true });
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });
 
@@ -187,7 +187,7 @@ test("scheduler reports complete context on normal tick and restart-incomplete c
       completeness: { complete: true, reasons: [] },
     });
   } finally {
-    await rm(dir, { recursive: true, force: true });
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });
 test("nextAllowedWindowStart & nextAllowedRun defer quiet-hours runs until allowed window", () => {
@@ -252,6 +252,6 @@ test("scheduler with quietHours defers due digest until allowed window", async (
     assert.strictEqual(runs.length, 1);
     await scheduler.stop();
   } finally {
-    await rm(dir, { recursive: true, force: true });
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });
