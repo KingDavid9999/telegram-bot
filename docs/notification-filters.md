@@ -219,3 +219,10 @@ Reasons never contain payload values: no addresses, claim titles, summaries, que
 | `maxReasonLength` | `MAX_EXPLANATION_REASON_LENGTH` (96) | 8 | Characters per `reason`; longer reasons end in `…`. |
 
 Dropped subtrees are counted in the parent's `omitted` field and `truncated` is set to `true`; truncation never changes `matched` or `reason`. Invalid values (`NaN`, `Infinity`) fall back to the default and values below the minimum are raised to it. The defaults fit the largest expression the parser accepts (`MAX_FILTER_TOKENS`, a left-deep chain of 24 comparisons) without truncation.
+## 4. Filter Expression Unit & Type Rules (`src/notifications/filter-expr.ts`)
+
+[`parseFilterExpression`](../src/notifications/filter-expr.ts) validates field types and unit compatibility at parse time (before live polling starts) and rejects mixed-unit comparisons with a `FilterParseError`:
+
+- **USDC atomic amount fields** (`stake`, `amount`, `totalPaid`, `totalFees`, `owedToChallengers`, `dust`, `gross`, `fee`, `net`, `poolA`, `poolB`): accept USDC literals (`100 USDC`, `$25.50`) or bare numbers (`100`, scaled to 7-decimal atomic USDC units).
+- **Identifiers, ledger numbers, and numeric parameters** (`claimId`, `marketId`, `ledger`, `deadline`, `feeBps`, `confidence`, `winnerSide`, `side`, `result`): accept plain numbers only. Comparing them with USDC literals (`100 USDC`, `$10`) is rejected as a mixed-unit comparison, both when an event name is specified and when `where ...` omits the event name.
+- **Non-USDC integer fields** (`shares` on `deposited`): accept integer numbers only (evaluated without USDC scaling). Comparing `shares` with a USDC literal or a fractional number is rejected at parse time.
