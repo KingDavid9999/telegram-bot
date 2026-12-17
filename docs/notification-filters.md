@@ -226,3 +226,12 @@ Dropped subtrees are counted in the parent's `omitted` field and `truncated` is 
 - **USDC atomic amount fields** (`stake`, `amount`, `totalPaid`, `totalFees`, `owedToChallengers`, `dust`, `gross`, `fee`, `net`, `poolA`, `poolB`): accept USDC literals (`100 USDC`, `$25.50`) or bare numbers (`100`, scaled to 7-decimal atomic USDC units).
 - **Identifiers, ledger numbers, and numeric parameters** (`claimId`, `marketId`, `ledger`, `deadline`, `feeBps`, `confidence`, `winnerSide`, `side`, `result`): accept plain numbers only. Comparing them with USDC literals (`100 USDC`, `$10`) is rejected as a mixed-unit comparison, both when an event name is specified and when `where ...` omits the event name.
 - **Non-USDC integer fields** (`shares` on `deposited`): accept integer numbers only (evaluated without USDC scaling). Comparing `shares` with a USDC literal or a fractional number is rejected at parse time.
+## 4. Atomic Filter Configuration Reloads
+
+For programmatic filter sets combining typed filter expressions ([`src/notifications/filter-expr.ts`](../src/notifications/filter-expr.ts)) and integer USDC amount thresholds ([`src/notifications/amount-threshold.ts`](../src/notifications/amount-threshold.ts)), [`src/notifications/filter-reload.ts`](../src/notifications/filter-reload.ts) provides atomic configuration reloads:
+
+- **`compileFilterConfig(candidate, version?)`**: Validates the entire candidate configuration (every expression in `expressions` and every threshold in `thresholds`) upfront and returns a frozen `CompiledFilterSet`. If any field is invalid, it throws `FilterConfigValidationError` with all collected `issues`—partial configurations are never produced.
+- **`AtomicFilterReloader`**:
+  - `reload(candidate)` compiles and validates the full candidate before performing a single atomic reference swap to the new `CompiledFilterSet`. On failure, it returns `{ ok: false, applied: false, error, filterSet }` and retains the previous working filter set unchanged (version does not increment).
+  - `reloadOrThrow(candidate)` performs the same atomic swap and throws `FilterConfigValidationError` on failure while retaining the previous working filter set.
+  - `matches(event)` evaluates an event against the active immutable snapshot via `evaluateFilterSet` (requires `meetsThreshold` and, when `rules` is non-empty, at least one matching `FilterRule`).
