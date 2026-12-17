@@ -108,6 +108,7 @@ import { isNotificationAllowed } from "./notifications/featureFlags.js";
 import { classifyPermanentSendError } from "./notifications/notifier.js";
 import { buildStatusSnapshot, writeStatusFile, type StatusSnapshot } from "./status.js";
 import { normalizeRpcEndpoint, validateLedgerWindow, type LedgerWindow } from "./stellar/client.js";
+import { writeFileDurable } from "./utils/durable-write.js";
 import {
   DEFAULT_CIRCUIT_COOLDOWN_MS,
   DEFAULT_CIRCUIT_FAILURE_THRESHOLD,
@@ -1682,8 +1683,7 @@ export async function writeBackupMetadata(
   const metaPath = cursorBackupMetadataPath(cursorFile);
   const tmp = `${metaPath}.tmp-${process.pid}-${randomUUID()}`;
   await mkdir(path.dirname(metaPath), { recursive: true });
-  await writeFile(tmp, `${JSON.stringify(metadata, null, 2)}\n`, "utf8");
-  await rename(tmp, metaPath);
+  await writeFileDurable(metaPath, tmp, `${JSON.stringify(metadata, null, 2)}\n`);
 }
 
 export async function readBackupMetadata(cursorFile: string): Promise<CursorBackupMetadata | null> {
@@ -2618,8 +2618,7 @@ export function createPoller(deps: PollerDeps) {
     try {
       await mkdir(path.dirname(countersFile), { recursive: true });
       const tmp = `${countersFile}.tmp`;
-      await writeFile(tmp, `${JSON.stringify(payload, null, 2)}\n`, "utf8");
-      await rename(tmp, countersFile);
+      await writeFileDurable(countersFile, tmp, `${JSON.stringify(payload, null, 2)}\n`);
       countersDirty = false;
       return true;
     } catch (err) {
@@ -2883,8 +2882,7 @@ export function createPoller(deps: PollerDeps) {
       // Write-then-rename: a crash mid-write must not leave a truncated file
       // that sends the next start back to the beginning of the retained window.
       const tmp = `${config.cursorFile}.tmp`;
-      await writeFile(tmp, `${JSON.stringify(payload, null, 2)}\n`, "utf8");
-      await rename(tmp, config.cursorFile);
+      await writeFileDurable(config.cursorFile, tmp, `${JSON.stringify(payload, null, 2)}\n`);
       // Copy the committed file to the backup. `copyFile` is not atomic
       // cross-filesystem, but the backup is always at least one generation
       // older than the primary — a crash here leaves the primary intact.
