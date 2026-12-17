@@ -14,6 +14,8 @@
  * 3. Hostile nesting (deep maps/vectors, excessive keys, oversized strings/bytes) is strictly bounded.
  * 4. Strings are sanitized to prevent newline/control character injection in logs/chat.
  * 5. Large integers are represented as decimal strings; lossy/unsafe numbers (> MAX_SAFE_INTEGER, non-finite) render as malformed.
+ * 5. Depth truncation is surfaced as the stable `DEPTH_LIMIT_REASON` rather than
+ *    being silently swallowed, so callers can tell a deep payload from a shallow one.
  */
 
 import { scValToNative, type rpc, type xdr } from "@stellar/stellar-sdk";
@@ -53,6 +55,18 @@ export interface DuplicateMapKeyCollision {
 
 /** Maximum number of topics allowed on a single Soroban event (protocol max is 4). */
 export const MAX_GENERIC_TOPICS = 4;
+
+/**
+ * Maximum nested vec/map collection depth in an event payload.
+ *
+ * Independent of XDR byte size: a handful of nested collections is a small
+ * wire value but can still exhaust the recursion budget of native conversion.
+ * The typed decoder applies the same bound before `scValToNative` runs.
+ */
+export const MAX_DECODED_COLLECTION_DEPTH = MAX_GENERIC_DEPTH;
+
+/** Stable reason reported when an event's collection depth exceeds the bound. */
+export const DEPTH_LIMIT_REASON = "collection depth limit exceeded";
 
 export interface GenericRenderOptions {
   maxDepth?: number;
@@ -100,7 +114,10 @@ export interface GenericDecodedEvent {
   payload: GenericEventPayload;
   /** Stable status code: `ok`, `unknown_event`, or `malformed_event`. */
   status: "ok" | "unknown_event" | "malformed_event";
-  /** Human-readable reason when `status` is not `ok`. */
+  /**
+   * Human-readable reason when `status` is not `ok`, or {@link DEPTH_LIMIT_REASON}
+   * when collection depth exceeded the bound.
+   */
   reason?: string;
 }
 
@@ -317,6 +334,114 @@ export function findDuplicateMapKey(
     if (collision) return collision;
   }
   return null;
+}
+
+// ── Collection Depth Probe ───────────────────────────────────────────────────
+
+/** Upper bound on nodes visited by the depth probe, so wide payloads stay cheap. */
+const MAX_DEPTH_SCAN_NODES = 10_000;
+
+/** Read an ScVal's arm name and payload without trusting getters. */
+function scValArm(val: unknown): { name: string; payload: unknown } | null {
+  if (val === null || typeof val !== "object") return null;
+  try {
+    const raw = val as { switch?: unknown; type?: unknown; value?: unknown };
+    let name: string;
+    if (typeof raw.switch === "function") {
+      const sw = (raw.switch as () => unknown).call(val);
+      name =
+        typeof sw === "object" && sw !== null && "name" in sw
+          ? String((sw as { name: unknown }).name)
+          : String(sw);
+    } else if (typeof raw.type === "string") {
+      name = raw.type;
+    } else {
+      return null;
+    }
+    let payload: unknown = raw.value;
+    if (typeof payload === "function") payload = (payload as () => unknown).call(val);
+    return { name, payload };
+  } catch {
+    return null;
+  }
+}
+
+/** Read one field of an ScMapEntry (method in SDK 16, getter in SDK 17). */
+function mapEntryField(entry: unknown, field: "key" | "val"): unknown {
+  if (entry === null || typeof entry !== "object") return undefined;
+  try {
+    const raw = (entry as Record<string, unknown>)[field];
+    return typeof raw === "function" ? (raw as () => unknown).call(entry) : raw;
+  } catch {
+    return undefined;
+  }
+}
+
+function isPlainObject(val: unknown): val is Record<string, unknown> {
+  if (val === null || typeof val !== "object" || Array.isArray(val)) return false;
+  if (val instanceof Map || val instanceof Date || ArrayBuffer.isView(val)) return false;
+  const proto = Object.getPrototypeOf(val);
+  return proto === Object.prototype || proto === null;
+}
+
+/** Children of a collection, plus whether `val` is a collection at all. */
+function collectionChildren(val: unknown): { children: unknown[]; isCollection: boolean } {
+  const arm = scValArm(val);
+  if (arm) {
+    if (arm.name !== "scvVec" && arm.name !== "scvMap") {
+      return { children: [], isCollection: false };
+    }
+    if (!Array.isArray(arm.payload)) return { children: [], isCollection: true };
+    const children: unknown[] = [];
+    for (const entry of arm.payload) {
+      if (scValArm(entry)) children.push(entry);
+      else children.push(mapEntryField(entry, "key"), mapEntryField(entry, "val"));
+    }
+    return { children, isCollection: true };
+  }
+  if (Array.isArray(val)) return { children: val, isCollection: true };
+  try {
+    if (val instanceof Map) {
+      return { children: Array.from(val.entries()).flat(), isCollection: true };
+    }
+    if (isPlainObject(val)) return { children: Object.values(val), isCollection: true };
+  } catch {
+    // A hostile getter must not turn the depth probe into an exception.
+    return { children: [], isCollection: true };
+  }
+  return { children: [], isCollection: false };
+}
+
+/**
+ * Deepest nested vec/map (or native array/object) in `val`, stopping as soon as
+ * `maxDepth` is exceeded. Iterative and exception-safe: it never serializes or
+ * natively converts the payload, so a small but deeply nested value can be
+ * rejected before either operation recurses.
+ */
+export function scValCollectionDepth(
+  val: unknown,
+  maxDepth: number = MAX_DECODED_COLLECTION_DEPTH,
+): number {
+  const pending: Array<{ val: unknown; depth: number }> = [{ val, depth: 0 }];
+  const seen = new WeakSet<object>();
+  let deepest = 0;
+  let scanned = 0;
+
+  while (pending.length > 0) {
+    const item = pending.pop()!;
+    if (++scanned > MAX_DEPTH_SCAN_NODES) break;
+    const { children, isCollection } = collectionChildren(item.val);
+    if (!isCollection) continue;
+    const childDepth = item.depth + 1;
+    if (childDepth > deepest) deepest = childDepth;
+    if (deepest > maxDepth) return deepest;
+    if (typeof item.val === "object" && item.val !== null) {
+      if (seen.has(item.val)) continue;
+      seen.add(item.val);
+    }
+    for (const child of children) pending.push({ val: child, depth: childDepth });
+  }
+  return deepest;
 }
 
 // ── Recursive Renderer ───────────────────────────────────────────────────────
@@ -922,6 +1047,9 @@ export function decodeGenericEvent(
   const eventName = extractEventName(rawTopics[0]);
 
   const maxDepth = options?.maxDepth ?? MAX_GENERIC_DEPTH;
+  const depthExceeded =
+    scValCollectionDepth(event.value, maxDepth) > maxDepth ||
+    rawTopics.some((topic) => scValCollectionDepth(topic, maxDepth) > maxDepth);
   let duplicateCollision: DuplicateMapKeyCollision | null = null;
   for (const t of rawTopics) {
     duplicateCollision = findDuplicateMapKey(t, maxDepth);
@@ -1013,6 +1141,7 @@ export function decodeGenericEvent(
     summary,
     status,
     reason,
+    ...(depthExceeded ? { reason: DEPTH_LIMIT_REASON } : {}),
     payload: {
       name: "generic",
       eventName,
@@ -1021,6 +1150,7 @@ export function decodeGenericEvent(
       summary,
       status,
       reason,
+      ...(depthExceeded ? { reason: DEPTH_LIMIT_REASON } : {}),
     },
   };
 }
