@@ -54,6 +54,9 @@ export interface ChatExport {
   /** The ordered list of ref strings (e.g. `"market:abc"`). */
   refs: string[];
 }
+export const DIGEST_INTERVAL_MIN_SECONDS = 60;
+
+export const DIGEST_INTERVAL_MAX_SECONDS = 7 * 24 * 60 * 60;
 
 export class FollowStoreError extends Error {
   constructor(message: string) {
