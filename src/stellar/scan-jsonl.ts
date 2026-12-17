@@ -7,6 +7,7 @@ export const DEFAULT_MAX_JSONL_LINE_BYTES = 64 * 1024; // 64 KiB
 
 /** Default chunk size in bytes when streaming JSONL files from disk. */
 export const DEFAULT_JSONL_CHUNK_BYTES = 64 * 1024; // 64 KiB
+import { ArchiveMetadataConflictError, type ArchiveMetadata } from "./archive.js";
 
 export interface ScanJsonlEventLine extends DecodedEvent {
   type: "event";
@@ -55,6 +56,15 @@ export interface JsonlLineRecord {
   line: string;
   lineNumber: number;
   bytes: number;
+}
+
+export interface FormatScanJsonlOptions {
+  /** Optional metadata associated with the scan capture. */
+  metadata?: ArchiveMetadata;
+  /** Expected network metadata; rejects captures with contradictory network metadata. */
+  expectedNetwork?: string;
+  /** Expected contractId metadata; rejects captures with contradictory contractId metadata or events. */
+  expectedContractId?: string;
 }
 
 /**
@@ -292,7 +302,38 @@ export async function* parseJsonlStream<T = unknown>(
  * line containing the histogram from {@link eventHistogram}, with a trailing
  * `\n` regardless of host operating system.
  */
-export function formatScanJsonl(events: readonly DecodedEvent[]): string {
+export function formatScanJsonl(
+  events: readonly DecodedEvent[],
+  options: FormatScanJsonlOptions = {},
+): string {
+  const { metadata, expectedNetwork, expectedContractId } = options;
+
+  if (expectedNetwork !== undefined && metadata?.network !== undefined && metadata.network !== expectedNetwork) {
+    throw new ArchiveMetadataConflictError(
+      `Scan network "${metadata.network}" contradicts expected network "${expectedNetwork}"`,
+    );
+  }
+  if (
+    expectedContractId !== undefined &&
+    metadata?.contractId !== undefined &&
+    metadata.contractId !== expectedContractId
+  ) {
+    throw new ArchiveMetadataConflictError(
+      `Scan contractId "${metadata.contractId}" contradicts expected contractId "${expectedContractId}"`,
+    );
+  }
+
+  const effectiveContractId = expectedContractId ?? metadata?.contractId;
+  if (effectiveContractId !== undefined) {
+    for (const event of events) {
+      if (event.contractId !== effectiveContractId) {
+        throw new ArchiveMetadataConflictError(
+          `Event contractId "${event.contractId}" contradicts expected contractId "${effectiveContractId}"`,
+        );
+      }
+    }
+  }
+
   const lines: string[] = [];
   for (const event of events) {
     lines.push(JSON.stringify({ type: "event", ...event }, scanJsonReplacer));

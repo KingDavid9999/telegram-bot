@@ -273,7 +273,8 @@ test("readArchive rejects an oversized record inside an archive file before pars
       },
     );
 
-    assert.deepEqual(seen, ["event-1"]);
+    // Metadata pre-validation scans every file with the bounded reader before iteration, so nothing is yielded.
+    assert.deepEqual(seen, []);
   });
 });
 
