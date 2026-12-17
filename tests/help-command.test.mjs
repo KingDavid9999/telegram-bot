@@ -19,13 +19,17 @@ const PUBLIC_LINES = [
   "/health — Health assessment and operational readiness",
   "/preview — Preview channel notification formatting",
   "/categories — Observed claim categories and counts",
+  "/follow — Subscribe this chat to a market or squad ref",
+  "/unfollow — Remove a follow subscription",
+  "/follows — List active follow subscriptions for this chat",
 ];
 const ALL_LINES = [
   ...PUBLIC_LINES.slice(0, 6),
   "/audit — Operator only: audit report \\(redacted, bounded\\)",
-  ...PUBLIC_LINES.slice(6),
+  ...PUBLIC_LINES.slice(6, 11),
   "/pause — Operator only: pause new scans",
   "/resume — Operator only: resume polling now",
+  ...PUBLIC_LINES.slice(11),
 ];
 
 function fixture(operatorTelegramUserId) {
@@ -68,7 +72,7 @@ for (const operatorId of [null, "42"]) {
         assert.ok(description.length >= 1 && description.length <= 256);
       }
     }
-    assert.equal(handlers.size, 17, "disabled operator handlers still enforce authorization");
+    assert.equal(handlers.size, 20, "disabled operator handlers still enforce authorization");
   });
 }
 

@@ -24,6 +24,9 @@ const PUBLIC_COMMANDS = [
   "health",
   "preview",
   "categories",
+  "follow",
+  "unfollow",
+  "follows",
 ];
 const OPERATOR_COMMANDS = ["audit", "pause", "resume"];
 const ALL_COMMANDS = [
@@ -41,6 +44,9 @@ const ALL_COMMANDS = [
   "categories",
   "pause",
   "resume",
+  "follow",
+  "unfollow",
+  "follows",
 ];
 const FAKE_VALUE = "123456789:TEST-ONLY-FAKE_VALUE-NEVER-USE";
 

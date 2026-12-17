@@ -495,6 +495,11 @@ export interface BotConfig extends StellarConfig {
   atomFeedMaxEntries: number;
   /** Optional public https URL used as the feed's self link. */
   atomFeedSelfUrl: string | null;
+  /**
+   * Path to the JSON file backing the follow store. When absent the /follow,
+   * /unfollow, and /follows commands reply with a "not configured" message.
+   */
+  followFile?: string | undefined;
 }
 
 /** Fallback drain budget when a config object predates `SHUTDOWN_TIMEOUT_MS`. */
@@ -1348,6 +1353,10 @@ export function loadConfig(): BotConfig {
     atomFeedEnabled: c.bool("ATOM_FEED_ENABLED", DEFAULTS.atomFeedEnabled),
     atomFeedMaxEntries: c.int("ATOM_FEED_MAX_ENTRIES", DEFAULTS.atomFeedMaxEntries, 1),
     atomFeedSelfUrl: c.optionalHttpsUrl("ATOM_FEED_SELF_URL"),
+    followFile: (() => {
+      const raw = c.get("FOLLOW_FILE");
+      return raw !== undefined ? path.resolve(process.cwd(), raw) : undefined;
+    })(),
   };
 
   // ── Build canonical routes and reject duplicates ───────────────────────────
@@ -1623,6 +1632,7 @@ export const CONFIG_KEYS: readonly ConfigKeySpec[] = [
   { key: "CURSOR_FILE", secret: false, hasBuiltInDefault: true },
   { key: "INSTANCE_LOCK_FILE", secret: false, hasBuiltInDefault: true },
   { key: "STATUS_FILE", secret: false, hasBuiltInDefault: true },
+  { key: "FOLLOW_FILE", secret: false },
   { key: "MAX_NOTIFICATIONS_PER_CYCLE", secret: false, hasBuiltInDefault: true },
   { key: "INTER_SEND_DELAY_MS", secret: false, hasBuiltInDefault: true },
   { key: "METRICS_PORT", secret: false },
