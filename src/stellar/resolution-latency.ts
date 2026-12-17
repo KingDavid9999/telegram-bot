@@ -2,6 +2,22 @@ import { mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { DEFAULT_DEDUP_WINDOW, EventDedupWindow, eventKey, type DedupableEvent } from "../dedup.js";
 import type { DecodedEvent } from "./decode.js";
+import {
+  computeCaptureCompleteness,
+  type CaptureCompleteness,
+  type CaptureCompletenessOptions,
+} from "./capture-completeness.js";
+
+export {
+  assertCompleteCapture,
+  computeCaptureCompleteness,
+  IncompleteCaptureError,
+  type CaptureCompleteness,
+  type CaptureCompletenessOptions,
+  type CaptureGap,
+  type CaptureGapInput,
+  type LedgerRange,
+} from "./capture-completeness.js";
 
 export const RESOLUTION_LATENCY_CHECKPOINT_FORMAT = "mimir-resolution-latency-checkpoint-v1";
 export const RESOLUTION_LATENCY_CHECKPOINT_VERSION = 1;
@@ -77,7 +93,7 @@ export interface ResolutionLatencyCheckpoint {
   maxPendingClaims: number;
 }
 
-export interface ResolutionLatencyOptions {
+export interface ResolutionLatencyOptions extends CaptureCompletenessOptions {
   /**
    * Builds a per-event identity component from a `DecodedEvent`. Defaults to
    * `${contractId}:${source}`, which keeps identical numeric claim IDs from
@@ -106,6 +122,14 @@ export interface ResolutionLatencyReport {
   checkpoint?: ResolutionLatencyCheckpoint;
   /** Events skipped because they were already accounted for in a resumed checkpoint or earlier page. */
   resumedDuplicates?: number;
+}
+
+/** One-shot {@link resolutionLatency} report, annotated with what the input actually covered. */
+export interface CapturedResolutionLatencyReport extends ResolutionLatencyReport {
+  /** Capture completeness metadata including ledger range and gap information. */
+  completeness: CaptureCompleteness;
+  /** Alias for completeness metadata. */
+  capture: CaptureCompleteness;
 }
 
 export class ResolutionLatencyCheckpointError extends Error {
@@ -612,12 +636,14 @@ export class ResolutionLatencyReducer {
  * `empty: true` rather than zero percentiles.
  */
 export function resolutionLatency(
-  events: readonly DecodedEvent[],
+  events: readonly DecodedEvent[] | null | undefined,
   options: ResolutionLatencyOptions = {},
-): ResolutionLatencyReport {
+): CapturedResolutionLatencyReport {
+  const completeness = computeCaptureCompleteness(events, options);
   const reducer = new ResolutionLatencyReducer(options);
   if (events && Array.isArray(events)) {
     reducer.addEvents(events);
   }
-  return reducer.toReport({ includeCheckpoint: options?.includeCheckpoint });
+  const report = reducer.toReport({ includeCheckpoint: options?.includeCheckpoint });
+  return { ...report, completeness, capture: completeness };
 }

@@ -17,6 +17,22 @@ import { mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { DEFAULT_DEDUP_WINDOW, EventDedupWindow, eventKey, type DedupableEvent } from "../dedup.js";
 import { formatUsdc, type DecodedEvent } from "./decode.js";
+import {
+  computeCaptureCompleteness,
+  type CaptureCompleteness,
+  type CaptureCompletenessOptions,
+} from "./capture-completeness.js";
+
+export {
+  assertCompleteCapture,
+  computeCaptureCompleteness,
+  IncompleteCaptureError,
+  type CaptureCompleteness,
+  type CaptureCompletenessOptions,
+  type CaptureGap,
+  type CaptureGapInput,
+  type LedgerRange,
+} from "./capture-completeness.js";
 
 export type VolumeBucketUnit = "hour" | "day";
 
@@ -58,7 +74,7 @@ export interface VolumeSeriesCheckpoint {
   dedupCapacity: number;
 }
 
-export interface VolumeSeriesOptions {
+export interface VolumeSeriesOptions extends CaptureCompletenessOptions {
   bucket: VolumeBucketUnit;
   /**
    * Builds a per-event identity component from a `DecodedEvent`. When omitted,
@@ -141,6 +157,23 @@ export interface VolumeSeriesResult {
   checkpoint?: VolumeSeriesCheckpoint;
   /** Events skipped because they were already accounted for in a resumed checkpoint or earlier page. */
   resumedDuplicates?: number;
+}
+
+/** One-shot {@link volumeSeries} result, annotated with what the input actually covered. */
+export interface CapturedVolumeSeriesResult extends VolumeSeriesResult {
+  /** Capture completeness metadata including ledger range and gap information. */
+  completeness: CaptureCompleteness;
+  /** Alias for completeness metadata. */
+  capture: CaptureCompleteness;
+  /**
+   * Verified global market totals across the entire market lifetime.
+   * Only populated when `completeness.isComplete` is true.
+   * `null` for partial captures to prevent partial captures from being presented as global market totals.
+   */
+  globalMarketTotals: {
+    totalChallengeStake: string;
+    totalSquadDeposit: string;
+  } | null;
 }
 
 export interface ExportedVolumeBucket extends VolumeBucket {
@@ -728,12 +761,25 @@ export class VolumeSeriesReducer {
 export function volumeSeries(
   events: readonly DecodedEvent[] | null | undefined,
   options: VolumeSeriesOptions,
-): VolumeSeriesResult {
+): CapturedVolumeSeriesResult {
+  // Derive capture completeness first so requireComplete rejects before any reduction.
+  const completeness = computeCaptureCompleteness(events, options);
   const reducer = new VolumeSeriesReducer(options);
   if (events && Array.isArray(events)) {
     reducer.addEvents(events);
   }
-  return reducer.toResult({ includeCheckpoint: options?.includeCheckpoint });
+  const result = reducer.toResult({ includeCheckpoint: options?.includeCheckpoint });
+  // Assign onto the reducer result so its non-enumerable helpers stay attached.
+  return Object.assign(result, {
+    completeness,
+    capture: completeness,
+    globalMarketTotals: completeness.isComplete
+      ? {
+          totalChallengeStake: result.totalChallengeStake ?? "0",
+          totalSquadDeposit: result.totalSquadDeposit ?? "0",
+        }
+      : null,
+  });
 }
 
 /**
