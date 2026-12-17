@@ -120,6 +120,13 @@ Diagnostics and errors are written to `stderr`, keeping `stdout` clean and machi
 | `4` | Dead-letter file access or I/O failure (e.g. permission denied or directory path) |
 
 ---
+## Incident Bundle Export (`src/dlq-cli.ts`)
+
+Operators can export a redacted incident bundle containing queue metadata and stable reason codes while omitting bot credentials, raw message text, and private destination identifiers:
+
+```bash
+npx tsx src/dlq-cli.ts bundle --file data/dead-letter.json --out /tmp/dlq-incident.json
+```
 
 ## Operator Inspection with `jq`
 
