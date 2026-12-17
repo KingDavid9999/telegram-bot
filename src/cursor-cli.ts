@@ -28,6 +28,8 @@ import {
   DuplicateCursorTargetError,
   parseAndMigrateCursorFile,
   snapshotCursorPositions,
+  writeBackupMetadata,
+  type CursorBackupMetadata,
   type CursorRecoveryPosition,
   type CursorDiagnosticCode,
   type CursorRecoveryRecord,
@@ -37,7 +39,7 @@ export const CURSOR_USAGE =
   "usage: npm run cursor -- <inspect|backup|restore|history|preview|check|migrate> [--file PATH] [--out PATH|--from PATH] " +
   "[--if-match DIGEST] [--expected-source-digest DIGEST] [--to LEDGER] [--target NAME] " +
   "[--retained-start LEDGER --retained-end LEDGER] [--archive PATH] [--market-contract ID] [--squad-contract ID] " +
-  "[--force] [--json]";
+  "[--ack-replay] [--force] [--json]";
 
 export class CursorConflictError extends Error {
   readonly code = "CURSOR_CONFLICT";
@@ -151,6 +153,7 @@ export interface RestoreCursorOptions extends BackupCursorOptions {
   expectedNetwork?: string;
   expectedContractIds?: Record<string, string>;
   now?: () => Date;
+  ackReplay?: boolean;
 }
 
 export interface RecoveryPreviewOptions {
@@ -345,6 +348,25 @@ export async function backupCursor(options: BackupCursorOptions): Promise<Backup
     throw new Error(`backup already exists at ${options.backupFile}; pass --force to overwrite`);
   }
   await writeAtomic(options.backupFile, raw, options.force === true);
+  const meta: CursorBackupMetadata = {
+    version: parsed.file.version,
+    recoveryGeneration: parsed.file.recoveryGeneration ?? 0,
+    updatedAt: parsed.file.updatedAt,
+    chainClockAt: parsed.file.chainClockAt,
+    targets: Object.fromEntries(
+      Object.entries(parsed.file.targets).map(([k, v]) => [
+        k,
+        { cursor: v.cursor, lastEventLedger: v.lastEventLedger },
+      ]),
+    ),
+  };
+  const metaFile = `${options.backupFile}.meta.json`;
+  await writeAtomic(metaFile, `${JSON.stringify(meta, null, 2)}\n`, options.force === true);
+  try {
+    await writeBackupMetadata(options.cursorFile, meta);
+  } catch {
+    // Non-fatal if cursor directory is read-only
+  }
   const digest = cursorDigest(raw);
   const version = parsed.file.version;
   const targets = Object.keys(parsed.file.targets).length;
@@ -498,11 +520,26 @@ export async function restoreCursor(options: RestoreCursorOptions): Promise<Rest
     }
     let before: Record<string, CursorRecoveryPosition> = {};
     let priorHistory: CursorRecoveryRecord[] = parsed.file.recoveryHistory ?? [];
+    let liveGeneration = 0;
     if (liveRawBefore !== null) {
       try {
         const liveParsed = parseAndMigrateCursorFile(liveRawBefore);
         before = snapshotCursorPositions(liveParsed.file.targets);
         priorHistory = liveParsed.file.recoveryHistory ?? [];
+        liveGeneration = liveParsed.file.recoveryGeneration ?? 0;
+        const liveMeta: CursorBackupMetadata = {
+          version: liveParsed.file.version,
+          recoveryGeneration: liveGeneration,
+          updatedAt: liveParsed.file.updatedAt,
+          chainClockAt: liveParsed.file.chainClockAt,
+          targets: Object.fromEntries(
+            Object.entries(liveParsed.file.targets).map(([k, v]) => [
+              k,
+              { cursor: v.cursor, lastEventLedger: v.lastEventLedger },
+            ]),
+          ),
+        };
+        await writeBackupMetadata(options.cursorFile, liveMeta);
       } catch {
         // Unreadable or corrupt live cursor: record empty before-positions
         // without copying raw bytes or secrets into recovery history.
@@ -511,6 +548,7 @@ export async function restoreCursor(options: RestoreCursorOptions): Promise<Rest
       }
     }
 
+    const backupGeneration = parsed.file.recoveryGeneration ?? 0;
     const after = snapshotCursorPositions(parsed.file.targets);
     const recoveryHistory = appendCursorRecoveryHistory(priorHistory, {
       at: (options.now ?? (() => new Date()))().toISOString(),
@@ -521,7 +559,18 @@ export async function restoreCursor(options: RestoreCursorOptions): Promise<Rest
     const nextFile = {
       ...parsed.file,
       recoveryHistory,
+      ...(options.ackReplay
+        ? {
+            replayAcknowledged: true,
+            recoveryGeneration: Math.max(liveGeneration, backupGeneration) + 1,
+          }
+        : {
+            recoveryGeneration: backupGeneration,
+          }),
     };
+    if (!options.ackReplay && "replayAcknowledged" in nextFile) {
+      delete (nextFile as { replayAcknowledged?: boolean }).replayAcknowledged;
+    }
 
     if (options.onBeforeWrite) {
       await options.onBeforeWrite();
@@ -559,7 +608,7 @@ export async function restoreCursor(options: RestoreCursorOptions): Promise<Rest
     const targets = Object.keys(nextFile.targets).length;
     console.log(
       `[cursor] restored schema=v${version} targets=${targets} digest=${digest.slice(0, 12)} ` +
-        `from ${options.backupFile} to ${options.cursorFile}`,
+        `from ${options.backupFile} to ${options.cursorFile}${options.ackReplay ? " (replay acknowledged)" : ""}`,
     );
     return {
       status: "restored",
@@ -826,6 +875,7 @@ interface CliOptions {
   expectedSourceDigest?: string;
   force: boolean;
   json: boolean;
+  ackReplay?: boolean;
 }
 
 function parseOptions(args: string[]): CliOptions {
@@ -838,10 +888,14 @@ function parseOptions(args: string[]): CliOptions {
 
   for (let index = 0; index < args.length; index += 1) {
     const arg = args[index] ?? "";
-    if (arg === "--force" || arg === "--json") {
+    if (arg === "--force" || arg === "--json" || arg === "--ack-replay" || arg === "--acknowledge-replay") {
       if (seen.has(arg)) throw new Error(`duplicate ${arg} option`);
       seen.add(arg);
-      options[arg.slice(2) as "force" | "json"] = true;
+      if (arg === "--ack-replay" || arg === "--acknowledge-replay") {
+        options.ackReplay = true;
+      } else {
+        options[arg.slice(2) as "force" | "json"] = true;
+      }
       continue;
     }
     if (!valued.has(arg)) {
@@ -1021,6 +1075,7 @@ export async function runCursorCli(options: RunCursorCliOptions = {}): Promise<{
       backupFile,
       lockFile,
       force: parsedOptions.force,
+      ackReplay: parsedOptions.ackReplay,
       expectedLiveDigest,
       expectedSourceDigest: parsedOptions.expectedSourceDigest,
       targets: resolveTargetConfigFromEnv(),
