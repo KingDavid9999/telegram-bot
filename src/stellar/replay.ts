@@ -12,7 +12,8 @@
  *   npm run replay -- --from 4226500 --json              # machine-readable
  *   npm run replay -- --from 4226500 --jsonl             # streaming JSONL
  *   npm run replay -- --merge-chunks a.jsonl,b.jsonl     # merge chunks to JSONL
- *   npm run replay -- --from 4226500 --send              # send to Telegram
+ *   npm run replay -- --from 4226500 --send --plan-digest <sha256>
+ *                                                        # send only after sign-off
  *   npm run replay -- --from 4226500 --mock              # local mock profile
  *   npm run replay -- --archive scan.json                # offline from scanner archive
  *   npm run replay -- --archive scan.json --from 4226500 --to 4226800
@@ -20,6 +21,10 @@
  * ── Safety ──────────────────────────────────────────────────────────────────
  *
  * - Requires explicit --send to actually post to Telegram (default: dry-run).
+ * - `--send` also requires `--plan-digest` matching the dry-run preview's plan
+ *   digest, which binds the delivery to the reviewed range and destinations.
+ * - `--send` also requires `--plan-digest` matching the dry-run preview's plan
+ *   digest, which binds the delivery to the reviewed range and destinations.
  * - `--from` below the RPC's retained floor is clamped with a warning.
  * - `--to` above the chain tip is clamped to the tip.
  * - `--to` before `--from` is a usage error (exit 2).
@@ -247,6 +252,8 @@ export interface ReplayReport {
   toLedger: number | null;
   dryRun: boolean;
   maxEvents?: number | undefined;
+  /** Signed-off plan for this run: range, destinations, and their digest (absent for --merge-chunks, which never delivers). */
+  plan?: ReplayPlan;
   budgetExhausted: boolean;
   completed: boolean;
   status?: ReplayRunStatus | undefined;
@@ -266,6 +273,103 @@ export interface ReplayReport {
   };
   /** Deterministic completeness certificate across all requested targets. */
   certificate: ReplayCompletenessCertificate;
+}
+
+// ── Signed-off replay plan ───────────────────────────────────────────────────
+
+export interface ReplayPlanDestination {
+  source: ContractSource;
+  contractId: string;
+}
+
+/**
+ * Reviewable replay plan: the normalized range and every contract destination
+ * the run will walk, bound together by a deterministic SHA-256 digest.
+ */
+export interface ReplayPlan {
+  format: "mimir-replay-plan-v1";
+  network: string;
+  /** Normalized `--from`: a ledger number or an opaque cursor token. */
+  from: string;
+  /** Inclusive upper bound, or null when the plan replays to the chain tip. */
+  to: number | null;
+  /** Selected contract sources, sorted for determinism. */
+  contracts: ContractSource[];
+  /** Contract destinations, sorted by source then contract id. */
+  destinations: ReplayPlanDestination[];
+  /** Lowercase hex SHA-256 of the canonical plan fields. */
+  digest: string;
+}
+
+export interface ReplayPlanInput {
+  network: string;
+  from: string | number;
+  to?: number | null | undefined;
+  targets: readonly Pick<WatchTarget, "source" | "contractId">[];
+}
+
+function compareCodePoints(a: string, b: string): number {
+  if (a < b) return -1;
+  if (a > b) return 1;
+  return 0;
+}
+
+/**
+ * Compute the SHA-256 plan digest over an explicit canonical form.
+ *
+ * The digest depends only on the plan format, network, normalized range, and
+ * the sorted contract destinations — never on flag order, object key order, or
+ * which of the two contracts was selected first. It deliberately excludes
+ * chain-tip/clamped values so a preview digest stays valid as the chain moves.
+ */
+export function computeReplayPlanDigest(
+  plan: Omit<ReplayPlan, "digest">,
+): string {
+  const destinations = plan.destinations
+    .map((destination) => [destination.source, destination.contractId])
+    .sort((a, b) =>
+      compareCodePoints(a[0] ?? "", b[0] ?? "") ||
+      compareCodePoints(a[1] ?? "", b[1] ?? ""),
+    );
+  const canonical = JSON.stringify([
+    plan.format,
+    plan.network,
+    plan.from,
+    plan.to,
+    [...plan.contracts].sort(compareCodePoints),
+    destinations,
+  ]);
+  return createHash("sha256").update(canonical).digest("hex");
+}
+
+/** Build a replay plan and its deterministic digest from the run's inputs. */
+export function buildReplayPlan(input: ReplayPlanInput): ReplayPlan {
+  const destinations: ReplayPlanDestination[] = input.targets
+    .map((target) => ({ source: target.source, contractId: target.contractId }))
+    .sort(
+      (a, b) =>
+        compareCodePoints(a.source, b.source) ||
+        compareCodePoints(a.contractId, b.contractId),
+    );
+  const contracts = [...new Set(destinations.map((destination) => destination.source))].sort(
+    compareCodePoints,
+  );
+
+  const base = {
+    format: "mimir-replay-plan-v1" as const,
+    network: input.network,
+    from: normalizeRangeFrom(input.from),
+    to: normalizeRangeTo(input.to),
+    contracts,
+    destinations,
+  };
+
+  return { ...base, digest: computeReplayPlanDigest(base) };
+}
+
+/** True when `value` is a lowercase hex SHA-256 plan digest. */
+export function isValidReplayPlanDigest(value: string): boolean {
+  return /^[0-9a-f]{64}$/.test(value);
 }
 
 // ── Progress / Checkpoint schema ─────────────────────────────────────────────
@@ -2443,6 +2547,7 @@ export async function runReplayCli(opts: {
   const certificateFile = flag("certificate-file");
   const rpmRaw = flag("rpm");
   const maxEventsRaw = flag("max-events");
+  const planDigestRaw = flag("plan-digest");
   const machineOutput = asJson || asJsonl || mergeChunks.length > 0;
   const progress = overrideDeps.progress ?? (machineOutput ? console.error.bind(console) : console.log.bind(console));
   const safeErr = (err: unknown): string => safeErrorMessage(err, []);
@@ -2533,7 +2638,7 @@ export async function runReplayCli(opts: {
 
   if (!fromRaw && !archivePath) {
     console.error("[replay] error: --from <ledger|cursor> or --archive <path> is required (or pass --merge-chunks <paths>)");
-    console.error("Usage: npm run replay -- (--from <ledger> | --archive <path>) [--to <ledger>] [--send] [--dry-run] [--contract market|squad] [--pages N] [--cap N] [--show N] [--json|--jsonl] [--out <path>] [--mock] [--progress-file <path>] [--rpm N] [--output-file <path>] [--certificate-file <path>] [--max-events N]");
+    console.error("Usage: npm run replay -- (--from <ledger> | --archive <path>) [--to <ledger>] [--send --plan-digest <sha256>] [--dry-run] [--contract market|squad] [--pages N] [--cap N] [--show N] [--json|--jsonl] [--out <path>] [--mock] [--progress-file <path>] [--rpm N] [--output-file <path>] [--certificate-file <path>] [--max-events N]");
     console.error("       npm run replay -- --merge-chunks <file1,file2,...> [--out <path>] [--dedup-window N]");
     return { report: null, exitCode: 2 };
   }
@@ -2564,6 +2669,23 @@ export async function runReplayCli(opts: {
       return { report: null, exitCode: 2 };
     }
     rpm = n;
+  }
+
+  // Validate the plan digest before doing any work.
+  if (planDigestRaw !== undefined && !isValidReplayPlanDigest(planDigestRaw)) {
+    console.error(
+      `[replay] error: --plan-digest must be a 64-character lowercase hex SHA-256 digest, got "${planDigestRaw}"`,
+    );
+    return { report: null, exitCode: 2 };
+  }
+  if (!dryRun && planDigestRaw === undefined) {
+    console.error(
+      "[replay] error: --send requires --plan-digest <digest> from a prior dry-run preview",
+    );
+    console.error(
+      "Run the same range and --contract selection without --send, review the plan digest, then pass it back.",
+    );
+    return { report: null, exitCode: 2 };
   }
 
   // Validate --max-events
@@ -2662,6 +2784,20 @@ export async function runReplayCli(opts: {
     ? [contractFilter]
     : ["market", "squad"];
 
+  // ── Signed-off plan ───────────────────────────────────────────────────────
+
+  const planMismatch = (plan: ReplayPlan): boolean => {
+    if (dryRun || planDigestRaw === plan.digest) return false;
+    console.error(
+      `[replay] error: plan digest mismatch — preview was ${planDigestRaw}, ` +
+        `current plan is ${plan.digest}`,
+    );
+    console.error(
+      "The range or destinations changed. Re-run the dry-run preview and review it before delivering.",
+    );
+    return true;
+  };
+
   // ── Offline archive mode (no RPC) ─────────────────────────────────────────
 
   if (archivePath) {
@@ -2679,6 +2815,15 @@ export async function runReplayCli(opts: {
       return { report: null, exitCode: 2 };
     }
 
+    // The archive's own oldest ledger stands in for an omitted --from; it is fixed for a given archive.
+    const plan = buildReplayPlan({
+      network,
+      from: fromRaw ?? archive.ledgers.oldest,
+      to: toLedger ?? null,
+      targets,
+    });
+    if (planMismatch(plan)) return { report: null, exitCode: 2 };
+
     if (!asJson) {
       progress(`[replay] network   ${network} · archive ${archivePath} (offline, no RPC)`);
       progress(
@@ -2686,9 +2831,10 @@ export async function runReplayCli(opts: {
           `${toLedger !== undefined ? `  to ${toLedger}` : `  to ${archive.ledgers.latest}`}`,
       );
       progress(`[replay] mode      ${dryRun ? "dry-run (use --send to deliver to Telegram)" : "SEND"}`);
+      progress(`[replay] plan      ${plan.digest}`);
     } else {
       progress(
-        `replay ${network} archive=${archivePath} from=${fromLedger ?? archive.ledgers.oldest} to=${toLedger ?? archive.ledgers.latest} mode=${dryRun ? "dry-run" : "send"}`,
+        `replay ${network} archive=${archivePath} from=${fromLedger ?? archive.ledgers.oldest} to=${toLedger ?? archive.ledgers.latest} mode=${dryRun ? "dry-run" : "send"} plan=${plan.digest}`,
       );
     }
 
@@ -2772,6 +2918,7 @@ export async function runReplayCli(opts: {
       fromLedger: requestedFrom,
       toLedger: requestedTo,
       dryRun,
+      plan,
       budgetExhausted: false,
       completed: certificate.complete,
       targets: targetResults,
@@ -2795,10 +2942,19 @@ export async function runReplayCli(opts: {
 
   const server = overrideDeps.server ?? createRpcServer(config);
 
+  const plan = buildReplayPlan({
+    network,
+    from: fromRaw!,
+    to: toLedger ?? null,
+    targets,
+  });
+  if (planMismatch(plan)) return { report: null, exitCode: 2 };
+
   if (!asJson) {
     progress(`[replay] network   ${network} · rpc ${config.rpcUrl}`);
     progress(`[replay] from      ${fromRaw!}${toLedger !== undefined ? `  to ${toLedger}` : "  (to chain tip)"}`);
     progress(`[replay] mode      ${dryRun ? "dry-run (use --send to deliver to Telegram)" : "SEND"}`);
+    progress(`[replay] plan      ${plan.digest}`);
     if (progressFile) progress(`[replay] progress  ${progressFile}`);
     if (outputFile) progress(`[replay] output    ${outputFile}`);
     if (certificateFile) progress(`[replay] cert      ${certificateFile}`);
@@ -2807,6 +2963,7 @@ export async function runReplayCli(opts: {
   } else {
     progress(
       `replay ${network} from=${fromRaw!} to=${toLedger ?? "tip"} mode=${dryRun ? "dry-run" : "send"}` +
+        ` plan=${plan.digest}` +
         (progressFile ? ` progress=${progressFile}` : "") +
         (outputFile ? ` output=${outputFile}` : "") +
         (certificateFile ? ` certificate=${certificateFile}` : "") +
@@ -3200,6 +3357,7 @@ export async function runReplayCli(opts: {
     fromLedger: fromLedger ?? 0,
     toLedger: toLedger ?? null,
     dryRun,
+    plan,
     ...(maxEvents !== undefined ? { maxEvents } : {}),
     budgetExhausted: anyBudgetExhausted,
     completed: allCompleted,
