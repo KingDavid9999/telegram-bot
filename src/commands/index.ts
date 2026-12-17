@@ -29,6 +29,7 @@ import "./filters.js";
 import "./health.js";
 import "./preview.js";
 import "./categories.js";
+import "./stats.js";
 import "./pause.js";
 import "./resume.js";
 import "./follow.js";
@@ -119,6 +120,12 @@ export {
   categoriesMessage,
   createCategoryCounter,
 } from "./categories.js";
+export {
+  statsCommand,
+  statsMessage,
+  statsSnapshotFromDeps,
+  type StatsSnapshot,
+} from "./stats.js";
 export { resumeCommand, resumeMessage } from "./resume.js";
 export { lastEventMessage, statusCommand, statusMessage } from "./status.js";
 export {

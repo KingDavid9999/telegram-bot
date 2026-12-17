@@ -108,6 +108,14 @@ export const COMMAND_DETAILS: Record<string, CommandDetail> = {
     description: "Display observed claim categories and counts derived from seen events, marking any filtered out by configuration.",
     examples: ["/categories"],
   },
+  stats: {
+    usage: "/stats",
+    arguments: "None",
+    whoCanRun: "Anyone in allowed chats",
+    operatorOnly: false,
+    description: "Display live notification delivery counters, Soroban RPC call and error counts, and process uptime.",
+    examples: ["/stats"],
+  },
   pause: {
     usage: "/pause",
     arguments: "None",

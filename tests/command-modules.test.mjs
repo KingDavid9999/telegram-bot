@@ -45,6 +45,7 @@ const MENU = [
   "health",
   "preview",
   "categories",
+  "stats",
   "pause",
   "resume",
   "follow",
