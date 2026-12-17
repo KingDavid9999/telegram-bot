@@ -33,6 +33,7 @@ import { sanitizeTelegramError } from "./notifier.js";
 
 export const DEFAULT_SEND_JOURNAL_MAX_ENTRIES = 1_000;
 export const DEFAULT_SEND_JOURNAL_MAX_BYTES = 1_000_000;
+export const SEND_JOURNAL_DIAGNOSTIC_MAX_CHARS = 200;
 
 export type DeliveryOutcome = "sent" | "failed" | "skipped";
 
@@ -42,7 +43,7 @@ export interface JournalDestination {
 }
 
 export interface JournalEntry {
-  kind: "intent" | "retry" | "done" | "error" | "timeout";
+  kind: "intent" | "retry" | "done" | "error" | "timeout" | "invalid_result";
   id: string;
   source: string;
   ledger: number;
@@ -61,6 +62,8 @@ export interface JournalEntry {
   errorCode?: number | string;
   /** Sanitized, redacted, and length-bounded error description. */
   errorDescription?: string;
+  /** Bounded diagnostic retained when a delivery result is invalid (e.g. missing message_id). */
+  diagnostic?: string;
   at: number;
   /**
    * Bounded, scrubbed description of the timeout that produced this entry.
@@ -141,6 +144,11 @@ export interface SendJournal {
     destination?: JournalDestination,
     outcome?: DeliveryOutcome,
   ): Promise<void>;
+  /**
+   * Record a bounded diagnostic when a send returned an invalid delivery result
+   * (such as missing `message_id`) without marking the intent as `done`.
+   */
+  recordInvalidResult(id: string, diagnostic: string): Promise<void>;
   recordError(entry: {
     id: string;
     source?: string;
@@ -218,6 +226,12 @@ function normalizeNonNegativeInt(value: unknown): number | undefined {
 function entryKey(id: string, chatId?: string, topicId?: number): string {
   if (chatId === undefined && topicId === undefined) return id;
   return `${id}\0${chatId ?? ""}\0${topicId !== undefined ? String(topicId) : ""}`;
+}
+
+function boundDiagnostic(raw: string): string {
+  const singleLine = raw.replace(/\s+/g, " ").trim();
+  if (singleLine.length <= SEND_JOURNAL_DIAGNOSTIC_MAX_CHARS) return singleLine;
+  return `${singleLine.slice(0, SEND_JOURNAL_DIAGNOSTIC_MAX_CHARS)}…`;
 }
 
 function line(entry: JournalEntry): string {
@@ -410,7 +424,12 @@ export function createSendJournal(options: SendJournalOptions): SendJournal {
     const errored = new Set<string>();
     // Latest retry schedule per event id (retry lines apply to every pending destination).
     const retries = new Map<string, { nextAttemptAt?: number; attempts?: number }>();
+    // Latest bounded diagnostic per event id from invalid delivery results.
+    const diagnostics = new Map<string, string>();
     for (const entry of entries) {
+      if (entry.kind === "invalid_result" && typeof entry.diagnostic === "string") {
+        diagnostics.set(entry.id, boundDiagnostic(entry.diagnostic));
+      }
       if (entry.kind === "done") {
         done.add(entryKey(entry.id, entry.chatId, entry.topicId));
       }
@@ -435,7 +454,9 @@ export function createSendJournal(options: SendJournalOptions): SendJournal {
       )
       .map((e) => {
         const retry = retries.get(e.id);
-        return retry ? { ...e, ...retry } : e;
+        const withRetry = retry ? { ...e, ...retry } : e;
+        const diag = diagnostics.get(e.id) ?? e.diagnostic;
+        return diag !== undefined ? { ...withRetry, diagnostic: boundDiagnostic(diag) } : withRetry;
       });
     // A retry schedule with no intent line (journal used only for retry
     // scheduling) is itself a pending delivery until a done/error settles it.
@@ -600,6 +621,22 @@ export function createSendJournal(options: SendJournalOptions): SendJournal {
     return pending.filter((e) => timedOut.has(e.id));
   }
 
+  async function recordInvalidResult(id: string, diagnostic: string): Promise<void> {
+    await append({
+      kind: "invalid_result",
+      id,
+      source: "",
+      ledger: 0,
+      eventName: "",
+      diagnostic: boundDiagnostic(diagnostic),
+      at: now(),
+    });
+    const stats = await journalStats();
+    if (stats.entries > maxEntries || stats.bytes > maxBytes) {
+      await compact();
+    }
+  }
+
   async function compact(): Promise<void> {
     const entries = await readLines();
     const done = new Set<string>();
@@ -646,6 +683,7 @@ export function createSendJournal(options: SendJournalOptions): SendJournal {
   return {
     recordIntent,
     recordDone,
+    recordInvalidResult,
     recordError,
     recordTimeout,
     loadUnknownOutcomes,

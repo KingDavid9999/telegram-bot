@@ -13,7 +13,10 @@ import { Address, Keypair, nativeToScVal } from "@stellar/stellar-sdk";
 
 import { createNotifier } from "../dist/notifications/notifier.js";
 import { sanitizeTelegramError } from "../dist/notifications/notifier.js";
-import { createSendJournal } from "../dist/notifications/send-journal.js";
+import {
+  createSendJournal,
+  SEND_JOURNAL_DIAGNOSTIC_MAX_CHARS,
+} from "../dist/notifications/send-journal.js";
 import { createPoller } from "../dist/poller.js";
 import { createTempDataDir } from "./helpers/temp-data.mjs";
 
@@ -651,6 +654,64 @@ test("send journal: recordError persists sanitized description, settles intent, 
     await journal.recordError({ id: "evt-fail-2", error: { error_code: 429, description: "Too Many Requests" } });
     await journal.recordError({ id: "evt-fail-3", error: { error_code: 500, description: "Internal Server Error" } });
     assert.ok((await journal.stats()).entries <= 2, "compaction bounds retained error entries");
+  } finally {
+    await dir.cleanup();
+  }
+});
+
+test("poller + notifier: response missing message_id is not confirmed and retains bounded recoverable journal entry", async () => {
+  const dir = await createTempDataDir("mimir-journal-missing-msgid-");
+  const journalFile = dir.file("send-journal.jsonl");
+  try {
+    const fakeBot = {
+      api: {
+        // Simulates a Telegram API / proxy response missing message_id.
+        sendMessage: async () => ({ ok: true }),
+      },
+    };
+    const notifier = createNotifier(
+      fakeBot,
+      { chatId: "-1001234567890", botToken: BOT_TOKEN },
+      { requireMessageId: true },
+    );
+
+    const poller = createPoller({
+      config: {
+        ...baseConfig(dir),
+        sendJournalFile: journalFile,
+      },
+      server: makeServer(),
+      send: notifier,
+      ...FAST_SEND,
+    });
+
+    await poller.runCycle();
+
+    const status = poller.status();
+    assert.equal(status.notificationsSent, 0, "missing message_id must not count as confirmed send");
+    assert.equal(status.notificationsFailed, 1, "missing message_id must count as failed delivery");
+
+    const raw = await readFile(journalFile, "utf8");
+    assert.ok(raw.includes('"kind":"intent"'), "intent is recorded");
+    assert.ok(!raw.includes('"kind":"done"'), "done must not be recorded");
+
+    const journal = createSendJournal({ filePath: journalFile });
+    const pending = await journal.loadPending();
+    assert.equal(pending.length, 1, "unresolved intent remains recoverable");
+    assert.equal(pending[0].id, "5001-0");
+    assert.match(pending[0].diagnostic ?? "", /message_id/);
+    assert.ok((pending[0].diagnostic ?? "").length <= SEND_JOURNAL_DIAGNOSTIC_MAX_CHARS + 1);
+
+    // Compaction keeps the unresolved entry and its bounded diagnostic, and
+    // recordInvalidResult bounds oversized diagnostics.
+    await journal.recordInvalidResult("5001-0", `overflow-${"x".repeat(500)}`);
+    await journal.compact();
+    const afterCompact = await journal.loadPending();
+    assert.equal(afterCompact.length, 1);
+    assert.ok(
+      (afterCompact[0].diagnostic ?? "").length <= SEND_JOURNAL_DIAGNOSTIC_MAX_CHARS + 1,
+      "diagnostic must remain bounded",
+    );
   } finally {
     await dir.cleanup();
   }

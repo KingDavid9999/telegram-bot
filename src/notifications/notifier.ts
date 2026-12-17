@@ -890,6 +890,11 @@ export interface NotifierRetryOptions {
 /** Optional extensions for {@link createNotifier}. */
 export interface NotifierOptions {
   retry?: NotifierRetryOptions | undefined;
+  /**
+   * When true, require a valid positive integer `message_id` in every
+   * `sendMessage` response and throw {@link InvalidDeliveryResultError} if missing.
+   */
+  requireMessageId?: boolean | undefined;
 }
 
 function extractRetryAfterMs(err: unknown): number | null {
@@ -921,6 +926,45 @@ function extractRetryAfterMs(err: unknown): number | null {
  * 400, and a formatters' `null` must never turn into a doomed send. The skip
  * is counted in {@link notifierSkips} and logged with bounded metadata.
  */
+/**
+ * Error thrown when Telegram's `sendMessage` response is missing a valid positive
+ * integer `message_id`, so the caller does not treat it as confirmed delivery.
+ */
+export class InvalidDeliveryResultError extends Error {
+  constructor(detail?: string) {
+    super(
+      detail
+        ? `Telegram sendMessage returned an invalid delivery result: ${detail}`
+        : "Telegram sendMessage returned an invalid delivery result (missing message_id)",
+    );
+    this.name = "InvalidDeliveryResultError";
+  }
+}
+
+/**
+ * Extract a valid Telegram `message_id` (positive finite integer) from a
+ * `sendMessage` response, or return `null` when missing or malformed.
+ */
+export function extractMessageId(response: unknown): number | null {
+  if (!response || typeof response !== "object") return null;
+  const id = (response as { message_id?: unknown }).message_id;
+  if (typeof id !== "number" || !Number.isInteger(id) || id <= 0) return null;
+  return id;
+}
+
+function assertDeliveryMessageId(response: unknown): void {
+  if (extractMessageId(response) !== null) return;
+  const shape =
+    response === null
+      ? "null"
+      : response === undefined
+        ? "undefined"
+        : typeof response === "object"
+          ? `missing/invalid message_id`
+          : typeof response;
+  throw new InvalidDeliveryResultError(shape);
+}
+
 export type Notifier = ((
   text: string | null,
   source?: ContractSource,
@@ -958,6 +1002,7 @@ export function createNotifier(
   const secrets = typeof config.botToken === "string" ? [config.botToken] : [];
   const sendJournal = options?.sendJournal;
   const retry = options?.retry;
+  const requireMessageId = options?.requireMessageId === true;
   const retryNow = retry?.now ?? Date.now;
   const retrySleep = retry?.sleep ?? defaultSleep;
   const initialBackoffMs = Math.max(0, retry?.initialBackoffMs ?? DEFAULT_NOTIFIER_INITIAL_BACKOFF_MS);
@@ -1035,7 +1080,8 @@ export function createNotifier(
     await pacer.waitForRoute(chatId);
     try {
       // The pacer wait happens outside the limiter so a cooling route never holds a slot.
-      await limiter.run(() => bot.api.sendMessage(chatId, body, payloadOptions));
+      const res = await limiter.run(() => bot.api.sendMessage(chatId, body, payloadOptions));
+      if (requireMessageId) assertDeliveryMessageId(res);
     } catch (err) {
       pacer.recordFloodResponse(chatId, err);
       throw err;
@@ -1293,6 +1339,17 @@ export function createNotifier(
       }
     };
 
+    const recordInvalidResult = async (err: InvalidDeliveryResultError): Promise<void> => {
+      if (!sendJournal || !eventId) return;
+      try {
+        await sendJournal.recordInvalidResult(eventId, err.message);
+      } catch (journalErr) {
+        console.error(
+          `[notifier] send journal invalid-result failed for ${eventId}: ${safeErrorMessage(journalErr, secrets)}`,
+        );
+      }
+    };
+
     let firstError: unknown;
     for (const dest of destinations) {
       try {
@@ -1317,7 +1374,12 @@ export function createNotifier(
             );
           }
         }
-        await recordDone(dest, "failed");
+        if (err instanceof InvalidDeliveryResultError) {
+          // Outcome unknown: keep the journal intent recoverable instead of settling it.
+          await recordInvalidResult(err);
+        } else {
+          await recordDone(dest, "failed");
+        }
         if (firstError === undefined) firstError = err;
       }
     }

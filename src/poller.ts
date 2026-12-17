@@ -89,6 +89,7 @@ import {
   type SendJournal,
 } from "./notifications/send-journal.js";
 import { resolveRouteChatId } from "./notifications/notifier.js";
+import { InvalidDeliveryResultError } from "./notifications/notifier.js";
 import {
   acquireInstanceLock,
   InstanceLockError,
@@ -2992,7 +2993,9 @@ export function createPoller(deps: PollerDeps) {
         // All retries exhausted. The event still counts as failed and the cursor
         // still advances — but the message is parked instead of dropped, so a
         // transient Telegram outage costs a delay rather than the notification.
-        if (sendJournal) {
+        // An invalid delivery result is an unknown outcome, not a confirmed rejection:
+        // it keeps the intent recoverable (with a diagnostic) instead of settling it.
+        if (sendJournal && !(err instanceof InvalidDeliveryResultError)) {
           try {
             await sendJournal.recordError({
               id: event.eventId,
@@ -3005,6 +3008,18 @@ export function createPoller(deps: PollerDeps) {
           } catch (journalErr) {
             console.error(
               `[poller] send journal error record failed for ${event.eventId}: ${safeErrorMessage(journalErr)}`,
+            );
+          }
+        }
+        if (sendJournal && err instanceof InvalidDeliveryResultError) {
+          try {
+            await sendJournal.recordInvalidResult(
+              event.eventId,
+              safeErrorMessage(err, [config.botToken]),
+            );
+          } catch (journalErr) {
+            console.error(
+              `[poller] send journal diagnostic failed for ${event.eventId}: ${safeErrorMessage(journalErr)}`,
             );
           }
         }

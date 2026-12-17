@@ -420,6 +420,8 @@ export {
   isChatNotFoundError,
   createSendLimiter,
   DEFAULT_MAX_CONCURRENT_SENDS,
+  extractMessageId,
+  InvalidDeliveryResultError,
   isMarkdownParseError,
   isForumTopicClosed,
   notifierSkips,
