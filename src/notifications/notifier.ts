@@ -16,7 +16,12 @@
 import { createHash } from "node:crypto";
 import type { Bot } from "grammy";
 
-import { applyChatMigration, type BotConfig, type TelegramRoute } from "../config.js";
+import {
+  applyChatMigration,
+  DEFAULT_ROUTE_COOLDOWN_MS,
+  type BotConfig,
+  type TelegramRoute,
+} from "../config.js";
 import { DEFAULT_MAX_LEN, redactText } from "../redact.js";
 import type { ContractSource } from "../stellar/decode.js";
 import {
@@ -135,13 +140,101 @@ export function extractMigrateToChatId(err: unknown): string | null {
   return null;
 }
 
+/**
+ * True when a Telegram send failed due to missing chat/channel permissions
+ * (e.g. 403 Forbidden, bot kicked/blocked/not a member, or 400 lacking send
+ * rights). Rate limits (429), auth errors (401), entity-parse errors (400),
+ * and transient network errors never qualify.
+ */
+export function isPermissionFailure(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  const record = err as { error_code?: unknown; description?: unknown; message?: unknown };
+  if (typeof record.error_code === "number") {
+    if (record.error_code === 403) return true;
+    if (record.error_code !== 400) return false;
+  }
+  const text = [record.description, record.message]
+    .filter((part): part is string => typeof part === "string" && part !== "")
+    .join(" ");
+  return /not enough rights|have no rights to send|chat_write_forbidden|bot was kicked|bot was blocked|bot is not a member|need administrator rights/i.test(
+    text,
+  );
+}
+
+// ── Route Cooldowns ──────────────────────────────────────────────────────────
+
+export interface RouteCooldownState {
+  chatId: string;
+  until: number;
+  failures: number;
+  reason: string;
+}
+
+export interface RouteCooldownTracker {
+  isInCooldown(chatId: string): boolean;
+  getCooldown(chatId: string): RouteCooldownState | undefined;
+  recordPermissionFailure(chatId: string, reason: string): RouteCooldownState | undefined;
+  clearCooldown(chatId: string): boolean;
+  clearAllCooldowns(): void;
+}
+
+export function createRouteCooldownTracker(
+  cooldownMs: number,
+  now: () => number = Date.now,
+): RouteCooldownTracker {
+  const entries = new Map<string, RouteCooldownState>();
+  const duration = Number.isFinite(cooldownMs) && cooldownMs > 0 ? cooldownMs : 0;
+
+  function activeEntry(chatId: string): RouteCooldownState | undefined {
+    const entry = entries.get(chatId);
+    if (!entry) return undefined;
+    if (now() >= entry.until) {
+      entries.delete(chatId);
+      return undefined;
+    }
+    return entry;
+  }
+
+  return {
+    isInCooldown(chatId: string): boolean {
+      return activeEntry(chatId) !== undefined;
+    },
+    getCooldown(chatId: string): RouteCooldownState | undefined {
+      const entry = activeEntry(chatId);
+      return entry ? { ...entry } : undefined;
+    },
+    recordPermissionFailure(chatId: string, reason: string): RouteCooldownState | undefined {
+      if (duration <= 0 || !chatId) return undefined;
+      const prev = entries.get(chatId);
+      const next: RouteCooldownState = {
+        chatId,
+        until: now() + duration,
+        failures: (prev?.failures ?? 0) + 1,
+        reason,
+      };
+      entries.set(chatId, next);
+      return { ...next };
+    },
+    clearCooldown(chatId: string): boolean {
+      return entries.delete(chatId);
+    },
+    clearAllCooldowns(): void {
+      entries.clear();
+    },
+  };
+}
+
 /** Optional dependencies for {@link createNotifier}. */
 export interface NotifierOptions {
+  /** Override per-route permission-failure cooldown in ms (`0` disables). */
+  cooldownMs?: number | undefined;
+  /** Optional external cooldown tracker shared across callers. */
+  cooldowns?: RouteCooldownTracker | undefined;
   /** Optional callback invoked when a route is updated via `migrate_to_chat_id`. */
   onRouteMigrated?: ((fromChatId: string, toChatId: string) => void) | undefined;
   /** Optional send journal for persisting per-destination delivery outcomes. */
   sendJournal?: SendJournal | undefined;
-  /** Clock override for journal timestamps (defaults to `Date.now`). */
+  /** Clock override for journal timestamps and cooldown timing (defaults to `Date.now`). */
   now?: (() => number) | undefined;
 }
 
@@ -323,10 +416,11 @@ export function routeStatus(activeRoutes: number): RouteStatus {
 // ── notifierSkips ────────────────────────────────────────────────────────────
 
 /**
- * Sends suppressed by the empty-message guard, counted so callers (and the
- * empty-text tests) can prove a blank render never reached the Telegram API.
+ * Sends suppressed by notifier guards (empty render or route permission
+ * cooldown), counted so callers can prove a skipped send never reached the
+ * Telegram API.
  */
-export const notifierSkips = { emptyText: 0 };
+export const notifierSkips = { emptyText: 0, routeCooldown: 0 };
 
 // ── previewRouting ───────────────────────────────────────────────────────────
 
@@ -408,6 +502,10 @@ export type Notifier = ((
 ) => Promise<void>) & {
   migrateRoute: (fromChatId: string, toChatId: string) => boolean;
   resolveChatId: (chatId: string) => string;
+  clearCooldown: (chatId: string) => boolean;
+  clearAllCooldowns: () => void;
+  isInCooldown: (chatId: string) => boolean;
+  getCooldown: (chatId: string) => RouteCooldownState | undefined;
 };
 
 export function createNotifier(
@@ -416,7 +514,7 @@ export function createNotifier(
     Partial<
       Pick<
         BotConfig,
-        "chatIds" | "linkPreviewMarket" | "linkPreviewSquad" | "silentEvents" | "routes"
+        "chatIds" | "linkPreviewMarket" | "linkPreviewSquad" | "silentEvents" | "routes" | "routeCooldownMs"
       >
     >,
   options?: NotifierOptions,
@@ -425,6 +523,8 @@ export function createNotifier(
   const secrets = typeof config.botToken === "string" ? [config.botToken] : [];
   const sendJournal = options?.sendJournal;
   const now = options?.now ?? Date.now;
+  const cooldownMs = options?.cooldownMs ?? config.routeCooldownMs ?? DEFAULT_ROUTE_COOLDOWN_MS;
+  const cooldowns = options?.cooldowns ?? createRouteCooldownTracker(cooldownMs, now);
   // Index verified routes by chatId for topic lookup at send time. Routes are
   // verified (verifyRoutes) before createNotifier is called.
   const routeMap = new Map<string, TelegramRoute>();
@@ -594,6 +694,19 @@ export function createNotifier(
       if (destinations.length === 0) return;
     }
 
+    // Destinations whose chat hit a permission failure are skipped until the
+    // cooldown expires or is cleared; the other destinations still send.
+    const cooling = destinations.filter((dest) => cooldowns.isInCooldown(dest.chatId));
+    if (cooling.length > 0) {
+      notifierSkips.routeCooldown += cooling.length;
+      console.warn(
+        `[notifier] skipped send during permission cooldown${eventRefLabel(extra?.eventRef)} ` +
+          `(source=${typeof source === "string" && source ? source.slice(0, 32) : "default"}, routes=${cooling.length})`,
+      );
+      destinations = destinations.filter((dest) => !cooldowns.isInCooldown(dest.chatId));
+      if (destinations.length === 0) return;
+    }
+
     // Select link preview settings based on the contract source.
     // Commands (where source is undefined) always use TELEGRAM_OPTIONS (disabled).
     const linkPreviewDisabled = resolveLinkPreviewDisabled(config, source);
@@ -655,8 +768,19 @@ export function createNotifier(
           if (!migratedTo || !migrateRoute(dest.chatId, migratedTo)) throw err;
           await sendToChat(migratedTo, text, notificationOptions, silentOption, extra, true, dest.topicId);
         }
+        cooldowns.clearCooldown(dest.chatId);
         await recordDone(dest, "sent");
       } catch (err) {
+        if (isPermissionFailure(err)) {
+          const reason = safeErrorMessage(err, secrets);
+          const state = cooldowns.recordPermissionFailure(dest.chatId, reason);
+          if (state) {
+            console.warn(
+              `[notifier] route entered permission cooldown for ${cooldownMs}ms` +
+                `${eventRefLabel(extra?.eventRef)}: ${reason}`,
+            );
+          }
+        }
         await recordDone(dest, "failed");
         if (firstError === undefined) firstError = err;
       }
@@ -664,5 +788,12 @@ export function createNotifier(
     if (firstError !== undefined) throw firstError;
   };
 
-  return Object.assign(notify, { migrateRoute, resolveChatId: resolveMigratedChatId });
+  return Object.assign(notify, {
+    migrateRoute,
+    resolveChatId: resolveMigratedChatId,
+    clearCooldown: (chatId: string) => cooldowns.clearCooldown(chatId),
+    clearAllCooldowns: () => cooldowns.clearAllCooldowns(),
+    isInCooldown: (chatId: string) => cooldowns.isInCooldown(chatId),
+    getCooldown: (chatId: string) => cooldowns.getCooldown(chatId),
+  });
 }
