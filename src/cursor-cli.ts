@@ -25,6 +25,7 @@ import {
   classifyCursorFsError,
   computeCursorTargetFingerprint,
   cursorDigest,
+  DuplicateCursorTargetError,
   parseAndMigrateCursorFile,
   snapshotCursorPositions,
   type CursorRecoveryPosition,
@@ -245,7 +246,10 @@ export async function assertDifferentPaths(left: string, right: string): Promise
 function validateCursor(raw: string, filePath: string): ReturnType<typeof parseAndMigrateCursorFile> {
   try {
     return parseAndMigrateCursorFile(raw);
-  } catch {
+  } catch (err) {
+    if (err instanceof DuplicateCursorTargetError) {
+      throw err;
+    }
     throw new CursorDiagnosticError(
       "CURSOR_CORRUPT_JSON",
       `cursor file at "${filePath}" is malformed JSON or uses an unsupported schema`,
