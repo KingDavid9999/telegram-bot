@@ -3,6 +3,18 @@ import { open, mkdir, readdir, readFile, rename, rm, unlink, chmod, writeFile } 
 import path from "node:path";
 import { scanJsonReplacer } from "./events.js";
 import type { DecodedEvent } from "./decode.js";
+import {
+  DEFAULT_JSONL_CHUNK_BYTES,
+  DEFAULT_MAX_JSONL_LINE_BYTES,
+  JsonlLineTooLongError,
+  streamBoundedJsonlLines,
+} from "./scan-jsonl.js";
+
+export {
+  DEFAULT_JSONL_CHUNK_BYTES,
+  DEFAULT_MAX_JSONL_LINE_BYTES,
+  JsonlLineTooLongError,
+};
 import { validateLedgerRange, type LedgerRange } from "./ledger-range.js";
 
 export { validateLedgerRange, type LedgerRange };
@@ -11,6 +23,20 @@ export interface EventArchiveOptions {
   dir: string;
   maxBytes?: number;
   maxFiles?: number;
+}
+
+export interface ReadArchiveOptions {
+  /**
+   * Maximum allowed byte length of a single JSONL record (excluding line ending).
+   * Oversized records are rejected before UTF-8 decoding or `JSON.parse`.
+   * Defaults to {@link DEFAULT_MAX_JSONL_LINE_BYTES} (64 KiB).
+   */
+  maxLineBytes?: number;
+  /**
+   * Fixed read buffer size in bytes for streaming each archive file.
+   * Defaults to {@link DEFAULT_JSONL_CHUNK_BYTES} (64 KiB).
+   */
+  chunkBytes?: number;
 }
 
 export interface EventArchive {
@@ -360,6 +386,58 @@ export async function compactArchive(
  * Accepts both LF (`\n`) and CRLF (`\r\n`) line endings without altering record
  * identities, skipping blank lines.
  */
+function validateChunkBytes(chunkBytes: number): number {
+  if (!Number.isFinite(chunkBytes) || !Number.isInteger(chunkBytes) || chunkBytes < 1) {
+    throw new RangeError("chunkBytes must be a positive finite integer");
+  }
+  return chunkBytes;
+}
+
+async function* readFileChunks(
+  filePath: string,
+  chunkBytes: number,
+): AsyncGenerator<Buffer, void, unknown> {
+  const handle = await open(filePath, "r");
+  try {
+    const buffer = Buffer.allocUnsafe(chunkBytes);
+    for (;;) {
+      const { bytesRead } = await handle.read(buffer, 0, chunkBytes, null);
+      if (bytesRead === 0) break;
+      yield buffer.subarray(0, bytesRead);
+    }
+  } finally {
+    await handle.close();
+  }
+}
+
+/**
+ * Stream decoded events from a single JSONL archive file using a fixed-size
+ * read buffer and a bounded line buffer. Oversized records are rejected with
+ * {@link JsonlLineTooLongError} before parsing; unparseable records throw
+ * {@link MalformedArchiveRecordError} naming the file and line.
+ */
+export async function* readArchiveFile(
+  filePath: string,
+  options: ReadArchiveOptions = {},
+): AsyncGenerator<DecodedEvent, void, unknown> {
+  const chunkBytes = validateChunkBytes(options.chunkBytes ?? DEFAULT_JSONL_CHUNK_BYTES);
+  const maxLineBytes = options.maxLineBytes ?? DEFAULT_MAX_JSONL_LINE_BYTES;
+  const source = path.basename(filePath);
+
+  for await (const { line, lineNumber } of streamBoundedJsonlLines(
+    readFileChunks(filePath, chunkBytes),
+    { maxLineBytes, source },
+  )) {
+    let parsed: DecodedEvent;
+    try {
+      parsed = JSON.parse(line) as DecodedEvent;
+    } catch {
+      throw new MalformedArchiveRecordError(filePath, lineNumber);
+    }
+    yield parsed;
+  }
+}
+
 export async function* readArchive(
   dir: string,
   options: ReadArchiveOptions = {},
@@ -369,30 +447,13 @@ export async function* readArchive(
   const retainCommitted = options.retainCommitted === true;
 
   for (const file of files) {
-    const filePath = path.join(dir, file);
-    const handle = await open(filePath, "r");
-    try {
-      const content = await handle.readFile({ encoding: "utf8" });
-      const lines = content.split(/\r?\n/);
-      for (let index = 0; index < lines.length; index += 1) {
-        const line = lines[index]!;
-        const trimmed = line.trim();
-        if (!trimmed) continue;
-        let parsed: DecodedEvent;
-        try {
-          parsed = JSON.parse(trimmed) as DecodedEvent;
-        } catch {
-          throw new MalformedArchiveRecordError(file, index + 1);
-        }
-
-        if (retainCommitted) {
-          yield parsed;
-        } else {
-          stagedEvents.push(parsed);
-        }
+    for await (const event of readArchiveFile(path.join(dir, file), options)) {
+      // shortcut: without retainCommitted, records are staged so a malformed record yields nothing; memory is then O(archive), not O(line).
+      if (retainCommitted) {
+        yield event;
+      } else {
+        stagedEvents.push(event);
       }
-    } finally {
-      await handle.close();
     }
   }
 
