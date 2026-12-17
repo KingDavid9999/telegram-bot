@@ -96,3 +96,8 @@ Operational reference describing all on-disk state files maintained by the Mimir
 - **Default Path**: `./data/send-journal.jsonl` (configured via `DEFAULTS.sendJournalFile` in [`src/config.ts`](../src/config.ts); empty disables)
 - **Write Pattern**: Append-only JSONL with `fsync` per entry, compacted atomically when exceeding `DEFAULT_SEND_JOURNAL_MAX_ENTRIES` (`1000`) or `DEFAULT_SEND_JOURNAL_MAX_BYTES` (`1000000`).
 - **Orphan Recovery**: Pending `intent` entries record `chatId` and `networkPassphrase`. On startup, `classifyPending` identifies orphaned entries whose route was removed/changed (`removed_route`) or whose network identity changed (`network_changed`). Orphaned entries are never silently replayed; `recoverOrphans` (or `onOrphanedJournalEntry` in `PollerDeps`) requires an explicit `discard` or `reroute` decision.
+### 8. Send Journal File (`SEND_JOURNAL_FILE`)
+- **Writer Module**: [`src/notifications/send-journal.ts`](../src/notifications/send-journal.ts) (`createSendJournal`)
+- **Default Path**: `./data/send-journal.jsonl` (configured via `DEFAULTS.sendJournalFile` in [`src/config.ts`](../src/config.ts); empty disables)
+- **Write Pattern**: Append-only JSONL with `fsync` per entry (`intent`, `done`, `error`), compacted atomically when exceeding `DEFAULT_SEND_JOURNAL_MAX_ENTRIES` (`1000`) or `DEFAULT_SEND_JOURNAL_MAX_BYTES` (`1000000`).
+- **Error Sanitization**: Failed sends recorded via `recordError` sanitize Telegram/transport errors with `sanitizeTelegramError` (`src/notifications/notifier.ts`), retaining stable `errorCode` values for operator triage while redacting credentials/tokens and clamping `errorDescription` to `DEFAULT_MAX_LEN` (`240`) characters.
