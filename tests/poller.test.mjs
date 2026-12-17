@@ -1447,7 +1447,6 @@ test("shutdown is bounded by its deadline and never clobbers the cursor file", a
   const directory = await mkdtemp(path.join(os.tmpdir(), "mimir-shutdown-deadline-"));
   const cursorFile = path.join(directory, "cursor.json");
   await writeFile(cursorFile, SHUT_CURSOR_FILE, "utf8");
-  const original = await readFile(cursorFile, "utf8");
 
   const poller = createPoller({
     config: baseConfig({ cursorFile, shutdownTimeoutMs: 9_000 }),
@@ -1457,6 +1456,9 @@ test("shutdown is bounded by its deadline and never clobbers the cursor file", a
 
   try {
     await poller.start();
+    // start() may rewrite a legacy file (target fingerprint binding, #1224);
+    // what shutdown must never do is clobber the file as it stands after start.
+    const original = await readFile(cursorFile, "utf8");
     const startedAt = Date.now();
     const result = await poller.shutdown({ timeoutMs: 80 });
     const elapsed = Date.now() - startedAt;
