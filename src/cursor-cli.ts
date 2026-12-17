@@ -540,7 +540,12 @@ export async function restoreCursor(options: RestoreCursorOptions): Promise<Rest
             ]),
           ),
         };
-        await writeBackupMetadata(options.cursorFile, liveMeta);
+        try {
+          await writeBackupMetadata(options.cursorFile, liveMeta);
+        } catch {
+          // Non-fatal, as in backupCursor: a metadata write failure must not
+          // erase the before-positions and history parsed above.
+        }
       } catch {
         // Unreadable or corrupt live cursor: record empty before-positions
         // without copying raw bytes or secrets into recovery history.

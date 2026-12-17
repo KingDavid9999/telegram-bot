@@ -152,9 +152,14 @@ test("cursor-cli differentiates permission failures from corrupt JSON and preser
 
   try {
     await mkdir(protectedDir, { recursive: true });
+    // One target: restore refuses an empty backup before it would reach the write.
     await writeFile(
       cursorFile,
-      JSON.stringify({ version: 1, updatedAt: "2026-10-01T00:00:00.000Z", targets: {} }),
+      JSON.stringify({
+        version: 1,
+        updatedAt: "2026-10-01T00:00:00.000Z",
+        targets: { market: { cursor: "123-0", lastEventLedger: 100 } },
+      }),
       "utf8",
     );
     await writeFile(corruptFile, "{not json", "utf8");
