@@ -1072,7 +1072,7 @@ test("list, show, and purge --yes reject duplicate entry IDs and preserve the so
         stderr: io.err,
       });
 
-      assert.equal(exitCode, 1, `expected exitCode 1 for ${argv[0]}`);
+      assert.equal(exitCode, DLQ_EXIT_CODES.MALFORMED_FILE, `expected the malformed-file exit code for ${argv[0]}`);
       assert.equal(io.stdout.length, 0);
       const errText = io.stderr.join("\n");
       assert.match(errText, /duplicate dead-letter entry id\(s\)/);

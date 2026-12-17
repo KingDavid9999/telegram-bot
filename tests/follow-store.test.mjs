@@ -230,14 +230,14 @@ test('deduplicates duplicate references on load without consuming extra quota sl
       maxTotal: 4,
     });
 
-    assert.deepStrictEqual(store.list('chat:1'), ['market:a1', 'squad:s1']);
-    assert.deepStrictEqual(store.list('chat:2'), ['market:b1']);
+    assert.deepStrictEqual(await store.list('chat:1'), ['market:a1', 'squad:s1']);
+    assert.deepStrictEqual(await store.list('chat:2'), ['market:b1']);
 
     // Only 3 unique entries exist (2 in chat:1, 1 in chat:2), so 1 more fits under both caps.
-    assert.strictEqual(store.follow('chat:1', 'market:a2'), true);
-    assert.deepStrictEqual(store.list('chat:1'), ['market:a1', 'squad:s1', 'market:a2']);
-    assert.throws(() => store.follow('chat:1', 'market:a3'), /per-chat follow limit reached \(3\)/);
-    assert.throws(() => store.follow('chat:2', 'market:b2'), /total follow limit reached \(4\)/);
+    assert.strictEqual(await store.follow('chat:1', 'market:a2'), true);
+    assert.deepStrictEqual(await store.list('chat:1'), ['market:a1', 'squad:s1', 'market:a2']);
+    await assert.rejects(() => store.follow('chat:1', 'market:a3'), /per-chat follow limit reached \(3\)/);
+    await assert.rejects(() => store.follow('chat:2', 'market:b2'), /total follow limit reached \(4\)/);
   });
 });
 
@@ -250,14 +250,14 @@ test('import deduplicates within payload and against existing follows before enf
       maxTotal: 3,
     });
 
-    store.follow('chat:1', 'market:a1');
+    await store.follow('chat:1', 'market:a1');
 
     // 3 entries in payload, but market:a1 is already followed and market:a2 is duplicated -> 1 net new.
     const res1 = store.import({
       'chat:1': ['market:a1', 'market:a2', 'market:a2'],
     });
     assert.deepStrictEqual(res1, { added: 1, skipped: 2 });
-    assert.deepStrictEqual(store.list('chat:1'), ['market:a1', 'market:a2']);
+    assert.deepStrictEqual(await store.list('chat:1'), ['market:a1', 'market:a2']);
 
     // StoreFile payload format also supported and deduplicated before total cap check.
     const res2 = store.import({
@@ -267,7 +267,7 @@ test('import deduplicates within payload and against existing follows before enf
       },
     });
     assert.deepStrictEqual(res2, { added: 1, skipped: 1 });
-    assert.deepStrictEqual(store.list('chat:2'), ['squad:s1']);
+    assert.deepStrictEqual(await store.list('chat:2'), ['squad:s1']);
   });
 });
 
@@ -280,14 +280,14 @@ test('import rejects limit violations and malformed inputs atomically without pa
       maxTotal: 3,
     });
 
-    store.follow('chat:1', 'market:a1');
+    await store.follow('chat:1', 'market:a1');
 
     // Per-chat cap exceeded even after deduplication.
     assert.throws(
       () => store.import({ 'chat:1': ['market:a2', 'market:a2', 'market:a3'] }),
       /per-chat follow limit reached \(2\)/,
     );
-    assert.deepStrictEqual(store.list('chat:1'), ['market:a1']);
+    assert.deepStrictEqual(await store.list('chat:1'), ['market:a1']);
 
     // Total cap exceeded across multiple chats; chat:2 must not be partially persisted.
     assert.throws(
@@ -298,8 +298,8 @@ test('import rejects limit violations and malformed inputs atomically without pa
         }),
       /total follow limit reached \(3\)/,
     );
-    assert.deepStrictEqual(store.list('chat:2'), []);
-    assert.deepStrictEqual(store.list('chat:3'), []);
+    assert.deepStrictEqual(await store.list('chat:2'), []);
+    assert.deepStrictEqual(await store.list('chat:3'), []);
 
     // Malformed ref in a later chat aborts the entire import.
     assert.throws(
@@ -310,7 +310,7 @@ test('import rejects limit violations and malformed inputs atomically without pa
         }),
       { name: 'FollowStoreError' },
     );
-    assert.deepStrictEqual(store.list('chat:2'), []);
+    assert.deepStrictEqual(await store.list('chat:2'), []);
   });
 });
 // ── #739 – noncanonical numeric identifier rejection ─────────────────────────
@@ -374,7 +374,7 @@ test('follow rejects noncanonical numeric ref ids', async () => {
       );
     }
     // No side-effects from the rejected calls.
-    assert.deepStrictEqual(store.list('chat:1'), []);
+    assert.deepStrictEqual(await store.list('chat:1'), []);
   });
 });
 
@@ -384,8 +384,8 @@ test('canonical numeric id "0" is not treated as leading-zero', async () => {
   assert.notStrictEqual(parseRef('squad:0'), null);
   await withTempDir(async (dir) => {
     const store = createFollowStore({ filePath: dir + '/follows.json' });
-    store.follow('chat:1', 'market:0');
-    assert.deepStrictEqual(store.list('chat:1'), ['market:0']);
+    await store.follow('chat:1', 'market:0');
+    assert.deepStrictEqual(await store.list('chat:1'), ['market:0']);
   });
 });
 // ── #742 – serialized follow-store mutations ──────────────────────────────────

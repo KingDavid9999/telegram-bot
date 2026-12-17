@@ -500,8 +500,16 @@ export class FollowStore {
     }
     let rawFollows: Record<string, unknown>;
     if ("version" in source && "follows" in source && typeof source.version === "number") {
-      if (source.version !== STORE_VERSION) {
+      // Version 1 (no network) and version 2 (network-bound) share the follows shape.
+      if (source.version !== 1 && source.version !== STORE_VERSION) {
         throw new FollowStoreError(`unsupported store version: ${String(source.version)}`);
+      }
+      if (
+        source.version === STORE_VERSION &&
+        this.network !== undefined &&
+        (source as { network?: unknown }).network !== this.network
+      ) {
+        throw new FollowStoreError("import payload is bound to a different network");
       }
       if (!isPlainObject(source.follows)) {
         throw new FollowStoreError("follows is not an object");

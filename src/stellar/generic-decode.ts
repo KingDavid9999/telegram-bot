@@ -1015,6 +1015,10 @@ export function decodeGenericEvent(
       : rawTopics.length === 0
         ? "empty topic array"
         : `topic count ${rawTopics.length} exceeds maximum of ${maxTopics}`;
+    // Preserve the envelope before the early return, like any other undecodable event.
+    if (options?.quarantine) {
+      void options.quarantine.quarantine(event, source, reason).catch(() => {});
+    }
     const summary = `[unknown] (malformed: ${reason})`;
     return {
       source,

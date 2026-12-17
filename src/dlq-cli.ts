@@ -44,6 +44,7 @@ import {
   DEAD_LETTER_MAX_ATTEMPTS,
   DEAD_LETTER_MAX_ENTRIES,
   DeadLetterAccessError,
+  DeadLetterDuplicateIdError,
   DeadLetterMalformedError,
   loadRecoveryCheckpoint,
   parseEntryTimestampMs,
@@ -1257,6 +1258,12 @@ export async function runDlqCli(
     if (err instanceof DeadLetterAccessError) {
       errOut(`[dlq] ${boundText(err.message, 300)}`);
       return { exitCode: DLQ_EXIT_CODES.ACCESS_ERROR };
+    }
+    if (err instanceof DeadLetterDuplicateIdError) {
+      // Duplicate ids are malformed file content; the ids embed chat ids, so redact.
+      const message = sanitizeDlqText(err.message, configuredChatIds(parsed.chatId), configuredSecrets());
+      errOut(`[dlq] ${boundText(message, 300)}`);
+      return { exitCode: DLQ_EXIT_CODES.MALFORMED_FILE };
     }
     const rawMessage = err instanceof Error ? err.message : "dlq command failed";
     const message = sanitizeDlqText(
