@@ -135,6 +135,9 @@ looks healthy but notifies nobody.
 | `npm run cursor -- backup` | Backs up the validated cursor file without contacting Stellar or Telegram |
 | `npm run cursor -- restore --from PATH` | Restores a validated backup while holding the poller lock; replacing an existing cursor requires `--force` |
 | `npm run cursor -- check --archive PATH` | Read-only: compares the cursor with a scan archive and reports identity mismatches, ledger gaps and contradictions; exits non-zero on errors |
+| `npm run cursor -- inspect` | Inspects the validated cursor file and prints its schema metadata and SHA-256 CAS digest without exposing cursor values |
+| `npm run cursor -- backup` | Backs up the validated cursor file without contacting Stellar or Telegram (supports `--if-match DIGEST`) |
+| `npm run cursor -- restore --from PATH` | Restores a validated backup while holding the poller lock and enforcing compare-and-swap checks (`--if-match DIGEST`, `--expected-source-digest DIGEST`); replacing an existing cursor requires `--force` |
 
 `/start`, `/help`, and Telegram's command menu are generated from the same
 command metadata used to register handlers. Without `OPERATOR_TELEGRAM_USER_ID`,
