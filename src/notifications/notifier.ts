@@ -230,6 +230,10 @@ export function createRouteCooldownTracker(
 
 /** Optional dependencies for {@link createNotifier}. */
 export interface NotifierOptions {
+  /** Shared limiter across destination routes (defaults to a fresh limiter per notifier). */
+  limiter?: SendLimiter | undefined;
+  /** Maximum concurrent sends when creating a default limiter. */
+  maxConcurrentSends?: number | undefined;
   /** Override per-route permission-failure cooldown in ms (`0` disables). */
   cooldownMs?: number | undefined;
   /** Optional external cooldown tracker shared across callers. */
@@ -681,6 +685,145 @@ export interface NotifierOptions {
   pacer?: RoutePacer | undefined;
 }
 
+// ── SendLimiter ──────────────────────────────────────────────────────────────
+
+/** Default maximum number of concurrent outbound Telegram `sendMessage` calls. */
+export const DEFAULT_MAX_CONCURRENT_SENDS = 4;
+
+export type SendLimiterShutdownMode = "drain" | "cancel";
+
+/**
+ * Thrown when a send is rejected because the {@link SendLimiter} was shut down
+ * (either newly submitted after shutdown or cancelled while queued).
+ */
+export class SendLimiterClosedError extends Error {
+  readonly mode: SendLimiterShutdownMode;
+
+  constructor(mode: SendLimiterShutdownMode = "drain") {
+    super(
+      mode === "cancel"
+        ? "Telegram send limiter shut down (pending sends cancelled)"
+        : "Telegram send limiter is shutting down",
+    );
+    this.name = "SendLimiterClosedError";
+    this.mode = mode;
+  }
+}
+
+export interface SendLimiterOptions {
+  /** Maximum number of concurrent `sendMessage` calls across all routes. */
+  maxConcurrent?: number | undefined;
+}
+
+export interface SendLimiterStats {
+  active: number;
+  queued: number;
+  maxConcurrent: number;
+  closed: boolean;
+}
+
+export interface SendLimiter {
+  run<T>(fn: () => Promise<T>): Promise<T>;
+  shutdown(mode?: SendLimiterShutdownMode): Promise<void>;
+  stats(): SendLimiterStats;
+}
+
+/**
+ * Bounded global concurrency limiter shared across all Telegram destination routes.
+ *
+ * `shutdown("drain")` stops accepting new work and waits for queued + in-flight
+ * sends to finish. `shutdown("cancel")` stops accepting new work, immediately
+ * rejects all queued sends with {@link SendLimiterClosedError}, and waits for
+ * in-flight sends to settle.
+ */
+export function createSendLimiter(options?: SendLimiterOptions): SendLimiter {
+  const maxConcurrent = options?.maxConcurrent ?? DEFAULT_MAX_CONCURRENT_SENDS;
+  if (!Number.isInteger(maxConcurrent) || maxConcurrent < 1) {
+    throw new RangeError(
+      `maxConcurrent must be a positive integer, got ${String(maxConcurrent)}`,
+    );
+  }
+
+  let active = 0;
+  let closed = false;
+  const queue: Array<{
+    fn: () => Promise<unknown>;
+    resolve: (value: unknown) => void;
+    reject: (reason?: unknown) => void;
+  }> = [];
+  const idleResolvers: Array<() => void> = [];
+
+  function notifyIdleIfDone(): void {
+    if (active === 0 && queue.length === 0 && idleResolvers.length > 0) {
+      const resolvers = idleResolvers.splice(0, idleResolvers.length);
+      for (const resolve of resolvers) resolve();
+    }
+  }
+
+  function startTask(
+    fn: () => Promise<unknown>,
+    resolve: (value: unknown) => void,
+    reject: (reason?: unknown) => void,
+  ): void {
+    active += 1;
+    Promise.resolve()
+      .then(fn)
+      .then(resolve, reject)
+      .finally(() => {
+        active -= 1;
+        const next = queue.shift();
+        if (next) {
+          startTask(next.fn, next.resolve, next.reject);
+        } else {
+          notifyIdleIfDone();
+        }
+      });
+  }
+
+  function run<T>(fn: () => Promise<T>): Promise<T> {
+    if (closed) {
+      return Promise.reject(new SendLimiterClosedError("drain"));
+    }
+    return new Promise<T>((resolve, reject) => {
+      if (active < maxConcurrent) {
+        startTask(
+          fn as () => Promise<unknown>,
+          resolve as (value: unknown) => void,
+          reject,
+        );
+      } else {
+        queue.push({
+          fn: fn as () => Promise<unknown>,
+          resolve: resolve as (value: unknown) => void,
+          reject,
+        });
+      }
+    });
+  }
+
+  function shutdown(mode: SendLimiterShutdownMode = "drain"): Promise<void> {
+    closed = true;
+    if (mode === "cancel" && queue.length > 0) {
+      const cancelled = queue.splice(0, queue.length);
+      for (const item of cancelled) {
+        item.reject(new SendLimiterClosedError("cancel"));
+      }
+    }
+    if (active === 0 && queue.length === 0) {
+      return Promise.resolve();
+    }
+    return new Promise<void>((resolve) => {
+      idleResolvers.push(resolve);
+    });
+  }
+
+  function stats(): SendLimiterStats {
+    return { active, queued: queue.length, maxConcurrent, closed };
+  }
+
+  return { run, shutdown, stats };
+}
+
 // ── createNotifier ───────────────────────────────────────────────────────────
 
 /**
@@ -712,6 +855,8 @@ export type Notifier = ((
   clearAllCooldowns: () => void;
   isInCooldown: (chatId: string) => boolean;
   getCooldown: (chatId: string) => RouteCooldownState | undefined;
+  limiter: SendLimiter;
+  shutdown: (mode?: SendLimiterShutdownMode) => Promise<void>;
 };
 
 export function createNotifier(
@@ -731,6 +876,8 @@ export function createNotifier(
   const now = options?.now ?? Date.now;
   const cooldownMs = options?.cooldownMs ?? config.routeCooldownMs ?? DEFAULT_ROUTE_COOLDOWN_MS;
   const cooldowns = options?.cooldowns ?? createRouteCooldownTracker(cooldownMs, now);
+  const limiter =
+    options?.limiter ?? createSendLimiter({ maxConcurrent: options?.maxConcurrentSends });
   const pacer =
     options?.pacer ??
     createRoutePacer({
@@ -747,7 +894,8 @@ export function createNotifier(
   ): Promise<void> => {
     await pacer.waitForRoute(chatId);
     try {
-      await bot.api.sendMessage(chatId, body, payloadOptions);
+      // The pacer wait happens outside the limiter so a cooling route never holds a slot.
+      await limiter.run(() => bot.api.sendMessage(chatId, body, payloadOptions));
     } catch (err) {
       pacer.recordFloodResponse(chatId, err);
       throw err;
@@ -1023,5 +1171,7 @@ export function createNotifier(
     clearAllCooldowns: () => cooldowns.clearAllCooldowns(),
     isInCooldown: (chatId: string) => cooldowns.isInCooldown(chatId),
     getCooldown: (chatId: string) => cooldowns.getCooldown(chatId),
+    limiter,
+    shutdown: (mode?: SendLimiterShutdownMode) => limiter.shutdown(mode),
   });
 }
