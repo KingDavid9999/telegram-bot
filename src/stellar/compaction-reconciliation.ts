@@ -209,8 +209,8 @@ function pushBig(
 
 function compareVolume(before: VolumeSeriesResult, after: VolumeSeriesResult): AggregateMismatch[] {
   const out: AggregateMismatch[] = [];
-  pushBig(out, "total", "challengeStake", BigInt(before.totalChallengeStake), BigInt(after.totalChallengeStake));
-  pushBig(out, "total", "squadDeposit", BigInt(before.totalSquadDeposit), BigInt(after.totalSquadDeposit));
+  pushBig(out, "total", "challengeStake", BigInt(before.totalChallengeStake ?? 0), BigInt(after.totalChallengeStake ?? 0));
+  pushBig(out, "total", "squadDeposit", BigInt(before.totalSquadDeposit ?? 0), BigInt(after.totalSquadDeposit ?? 0));
   pushNum(out, "volume", "total", "processedEvents", before.processedEvents, after.processedEvents);
   pushNum(out, "volume", "total", "skippedWithoutAt", before.skippedWithoutAt, after.skippedWithoutAt);
 
@@ -363,8 +363,8 @@ export function reconcileCompaction(
       expectedEvents,
       unexpectedEvents,
       impact: {
-        challengeStake: (BigInt(fullVolume.totalChallengeStake) - BigInt(sharedVolume.totalChallengeStake)).toString(),
-        squadDeposit: (BigInt(fullVolume.totalSquadDeposit) - BigInt(sharedVolume.totalSquadDeposit)).toString(),
+        challengeStake: (BigInt(fullVolume.totalChallengeStake ?? 0) - BigInt(sharedVolume.totalChallengeStake ?? 0)).toString(),
+        squadDeposit: (BigInt(fullVolume.totalSquadDeposit ?? 0) - BigInt(sharedVolume.totalSquadDeposit ?? 0)).toString(),
         pairedClaims: pairedClaims(fullLatency) - pairedClaims(sharedLatency),
       },
     },

@@ -90,7 +90,7 @@ export interface AnalyticsSummary {
   volume: {
     /** Bucket range, null when no event fell in a bucket. `endAt` is exclusive. */
     bounds: { startAt: number; endAt: number; bucketCount: number } | null;
-    totals: { challengeStake: string; squadDeposit: string };
+    totals: { challengeStake: string | null; squadDeposit: string | null };
     buckets: AnalyticsVolumeBucket[];
     completeness: {
       processedEvents: number;
