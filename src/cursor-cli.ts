@@ -22,11 +22,13 @@ import { readArchive } from "./stellar/archive.js";
 import {
   appendCursorRecoveryHistory,
   checkCursorCas,
+  classifyCursorFsError,
   computeCursorTargetFingerprint,
   cursorDigest,
   parseAndMigrateCursorFile,
   snapshotCursorPositions,
   type CursorRecoveryPosition,
+  type CursorDiagnosticCode,
   type CursorRecoveryRecord,
 } from "./poller.js";
 
@@ -77,6 +79,43 @@ export interface MigrateCursorOptions extends TargetFingerprintConfig {
   cursorFile: string;
   lockFile: string;
   force?: boolean;
+}
+
+export class CursorDiagnosticError extends Error {
+  readonly code: CursorDiagnosticCode;
+  readonly errno?: string | undefined;
+
+  constructor(code: CursorDiagnosticCode, message: string, errno?: string) {
+    super(`[${code}] ${message}`);
+    this.name = "CursorDiagnosticError";
+    this.code = code;
+    this.errno = errno;
+  }
+}
+
+function toCursorFsDiagnostic(err: unknown, targetPath: string, operation: string): CursorDiagnosticError {
+  if (err instanceof CursorDiagnosticError) return err;
+  const classified = classifyCursorFsError(err);
+  const errnoSuffix = classified.errnoCode ? ` (${classified.errnoCode})` : "";
+  if (classified.kind === "not_found") {
+    return new CursorDiagnosticError(
+      "CURSOR_NOT_FOUND",
+      `cursor file not found while ${operation} "${targetPath}"`,
+      classified.errnoCode,
+    );
+  }
+  if (classified.kind === "permission") {
+    return new CursorDiagnosticError(
+      "CURSOR_PERMISSION_DENIED",
+      `cursor directory or file permission failure while ${operation} "${targetPath}"${errnoSuffix}; existing files were preserved`,
+      classified.errnoCode,
+    );
+  }
+  return new CursorDiagnosticError(
+    "CURSOR_IO_ERROR",
+    `operational I/O failure while ${operation} "${targetPath}"${errnoSuffix}; existing files were preserved`,
+    classified.errnoCode,
+  );
 }
 
 export interface BackupCursorOptions {
@@ -153,8 +192,9 @@ async function exists(filePath: string): Promise<boolean> {
     await access(filePath);
     return true;
   } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === "ENOENT") return false;
-    throw err;
+    const classified = classifyCursorFsError(err);
+    if (classified.kind === "not_found") return false;
+    throw toCursorFsDiagnostic(err, filePath, "checking");
   }
 }
 
@@ -202,16 +242,31 @@ export async function assertDifferentPaths(left: string, right: string): Promise
   }
 }
 
-function validateCursor(raw: string): ReturnType<typeof parseAndMigrateCursorFile> {
+function validateCursor(raw: string, filePath: string): ReturnType<typeof parseAndMigrateCursorFile> {
   try {
     return parseAndMigrateCursorFile(raw);
   } catch {
-    throw new Error("cursor file is malformed or uses an unsupported schema");
+    throw new CursorDiagnosticError(
+      "CURSOR_CORRUPT_JSON",
+      `cursor file at "${filePath}" is malformed JSON or uses an unsupported schema`,
+    );
+  }
+}
+
+async function readCursorText(filePath: string): Promise<string> {
+  try {
+    return await readFile(filePath, "utf8");
+  } catch (err) {
+    throw toCursorFsDiagnostic(err, filePath, "reading");
   }
 }
 
 async function writeAtomic(filePath: string, contents: string, replace: boolean): Promise<void> {
-  await mkdir(path.dirname(filePath), { recursive: true });
+  try {
+    await mkdir(path.dirname(filePath), { recursive: true });
+  } catch (err) {
+    throw toCursorFsDiagnostic(err, path.dirname(filePath), "preparing directory for");
+  }
   const temporaryPath = `${filePath}.tmp-${process.pid}-${randomUUID()}`;
 
   try {
@@ -225,9 +280,13 @@ async function writeAtomic(filePath: string, contents: string, replace: boolean)
         if ((err as NodeJS.ErrnoException).code === "EEXIST") {
           throw new Error(`destination already exists at ${filePath}; pass --force to overwrite`);
         }
-        throw err;
+        throw toCursorFsDiagnostic(err, filePath, "writing");
       }
     }
+  } catch (err) {
+    if (err instanceof CursorDiagnosticError) throw err;
+    if (err instanceof Error && err.message.includes("destination already exists")) throw err;
+    throw toCursorFsDiagnostic(err, filePath, "writing");
   } finally {
     await unlink(temporaryPath).catch(() => undefined);
   }
@@ -237,7 +296,19 @@ async function readOptionalFile(filePath: string): Promise<string | null> {
   try {
     return await readFile(filePath, "utf8");
   } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === "ENOENT") return null;
+    if (classifyCursorFsError(err).kind === "not_found") return null;
+    throw toCursorFsDiagnostic(err, filePath, "reading");
+  }
+}
+
+async function acquireCursorLock(lockFile: string): Promise<Awaited<ReturnType<typeof acquireInstanceLock>>> {
+  try {
+    return await acquireInstanceLock(lockFile);
+  } catch (err) {
+    const classified = classifyCursorFsError(err);
+    if (classified.kind === "permission" || classified.kind === "io") {
+      throw toCursorFsDiagnostic(err, lockFile, "acquiring lock at");
+    }
     throw err;
   }
 }
@@ -248,7 +319,7 @@ export async function inspectCursor(options: InspectCursorOptions): Promise<Insp
   if (raw === null) {
     return { exists: false, digest: null, version: null, targets: 0 };
   }
-  const parsed = validateCursor(raw);
+  const parsed = validateCursor(raw, options.cursorFile);
   return {
     exists: true,
     digest: cursorDigest(raw),
@@ -260,12 +331,12 @@ export async function inspectCursor(options: InspectCursorOptions): Promise<Insp
 /** Copy a validated supported cursor snapshot without exposing cursor values. */
 export async function backupCursor(options: BackupCursorOptions): Promise<BackupCursorResult> {
   await assertDifferentPaths(options.cursorFile, options.backupFile);
-  const raw = await readFile(options.cursorFile, "utf8");
+  const raw = await readCursorText(options.cursorFile);
   const cas = checkCursorCas(raw, options.expectedDigest);
   if (!cas.ok) {
     throw new CursorConflictError("live", cas.expected, cas.actual, cas.reason);
   }
-  const parsed = validateCursor(raw);
+  const parsed = validateCursor(raw, options.cursorFile);
   if (!options.force && (await exists(options.backupFile))) {
     throw new Error(`backup already exists at ${options.backupFile}; pass --force to overwrite`);
   }
@@ -369,15 +440,15 @@ function validateBackupOwnership(
  */
 export async function restoreCursor(options: RestoreCursorOptions): Promise<RestoreCursorResult> {
   await assertDifferentPaths(options.cursorFile, options.backupFile);
-  const initialSourceRaw = await readFile(options.backupFile, "utf8");
+  const initialSourceRaw = await readCursorText(options.backupFile);
   const initialSourceDigest = cursorDigest(initialSourceRaw);
   const sourceCas = checkCursorCas(initialSourceRaw, options.expectedSourceDigest);
   if (!sourceCas.ok) {
     throw new CursorConflictError("source", sourceCas.expected, sourceCas.actual, sourceCas.reason);
   }
-  const parsed = validateCursor(initialSourceRaw);
+  const parsed = validateCursor(initialSourceRaw, options.backupFile);
 
-  const lock = await acquireInstanceLock(options.lockFile);
+  const lock = await acquireCursorLock(options.lockFile);
   try {
     const liveRawBefore = await readOptionalFile(options.cursorFile);
     const liveExpected =
@@ -510,10 +581,10 @@ export async function migrateCursor(options: MigrateCursorOptions): Promise<{
   bound: number;
   reset: number;
 }> {
-  const lock = await acquireInstanceLock(options.lockFile);
+  const lock = await acquireCursorLock(options.lockFile);
   try {
-    const raw = await readFile(options.cursorFile, "utf8");
-    const parsed = validateCursor(raw);
+    const raw = await readCursorText(options.cursorFile);
+    const parsed = validateCursor(raw, options.cursorFile);
     const expected = expectedFingerprints(options);
     let bound = 0;
     let reset = 0;
@@ -571,8 +642,8 @@ export async function previewRecovery(options: RecoveryPreviewOptions): Promise<
     throw new Error("retained window start must not exceed end");
   }
 
-  const raw = await readFile(options.cursorFile, "utf8");
-  const parsed = validateCursor(raw);
+  const raw = await readCursorText(options.cursorFile);
+  const parsed = validateCursor(raw, options.cursorFile);
   const targetNames = options.target !== undefined ? [options.target] : Object.keys(parsed.file.targets);
   if (options.target !== undefined && !(options.target in parsed.file.targets)) {
     throw new Error(`target not found in cursor file: ${options.target}`);
@@ -666,8 +737,8 @@ export function summarizePositions(positions: Record<string, CursorRecoveryPosit
 
 /** Read and print the bounded recovery history from a validated cursor file. */
 export async function readCursorRecoveryHistory(cursorFile: string): Promise<CursorRecoveryRecord[]> {
-  const raw = await readFile(cursorFile, "utf8");
-  const parsed = validateCursor(raw);
+  const raw = await readCursorText(cursorFile);
+  const parsed = validateCursor(raw, cursorFile);
   return parsed.file.recoveryHistory ?? [];
 }
 
@@ -728,8 +799,8 @@ export interface CheckCursorOptions {
  * modified, whatever the result.
  */
 export async function checkCursor(options: CheckCursorOptions): Promise<CursorConsistencyReport> {
-  const raw = await readFile(options.cursorFile, "utf8");
-  const parsed = validateCursor(raw);
+  const raw = await readCursorText(options.cursorFile);
+  const parsed = validateCursor(raw, options.cursorFile);
   const records = await readScanArchiveRecords(options.archivePath);
   return checkCursorConsistency(parsed.file, records, {
     expectedContracts: options.expectedContracts,
