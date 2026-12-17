@@ -31,6 +31,7 @@ import { iconForCategory } from "./category-icons.js";
 import {
   formatCompletenessLabel,
   groupDigestEvents,
+  sortDigestEvents,
   normalizeDigestCompleteness,
   type DigestPeriodCompleteness,
 } from "./digest-grouping.js";
@@ -402,8 +403,12 @@ export interface FormatDigestOptions {
    * Multi-event groups get an escaped Group_Key header and indented sub-lines;
    * singletons are rendered exactly like the flat layout.
    *
-   * Defaults to `false` — the existing flat layout is unchanged when this
-   * option is omitted or set to `false`.
+   * Defaults to `false` — the existing one-bullet-per-event flat layout is
+   * unchanged when this option is omitted or set to `false`.
+   *
+   * Both layouts order events via {@link sortDigestEvents}: chain close time,
+   * then canonical chain identity when timestamps are equal. This makes replay
+   * and live processing emit byte-identical digests for the same event set.
    */
   grouped?: boolean;
   /**
@@ -473,6 +478,8 @@ function renderGroupedDigest(
  * `"restart"`) to label an incomplete period explicitly so partial counts are
  * never presented as complete ledger summaries.
  * The default (`{}` or no second argument) produces the unchanged flat layout.
+ * Both layouts use deterministic chain-time + canonical-identity ordering, so
+ * equal timestamps never make replay output depend on arrival order.
  */
 export function formatDigest(
   events: readonly DecodedEvent[],
@@ -488,7 +495,7 @@ export function formatDigest(
     ].join("\n");
   }
   if (options.grouped) return renderGroupedDigest(events, completeness);
-  const lines = events.map(flatLine);
+  const lines = sortDigestEvents(events).map(flatLine);
   return [digestHeader(events.length, completeness), "", ...lines].join("\n");
 }
 
