@@ -273,6 +273,12 @@ export function summarizeDeadLetters(
     maxAttemptsSeen,
   };
 }
+export interface DeadLetterAckResult {
+  acknowledged: DeadLetterEntry[];
+  acknowledgedIds: string[];
+  unmatchedIds: string[];
+  remaining: number;
+}
 
 export interface DeadLetterQueueOptions {
   /**
@@ -427,6 +433,7 @@ export interface DeadLetterLoadOptions {
   /** Suppress informational `loaded ...` stdout logging (keeps CLI stdout machine-readable). */
   quiet?: boolean;
 }
+export const DEAD_LETTER_MAX_ACK_IDS = 100;
 
 const ERROR_TRUNCATE = 200;
 /** Telegram's own message ceiling (4,096) minus room for the queue's own text. */
@@ -885,11 +892,73 @@ export function createDeadLetterQueue(options: DeadLetterQueueOptions) {
     };
   }
 
+  /**
+   * Atomically acknowledge (remove) an explicit, bounded list of inspected
+   * dead-letter entry IDs. Unmatched IDs are reported and all non-matching
+   * queued entries are preserved untouched in their original order.
+   */
+  async function acknowledge(ids: readonly string[]): Promise<DeadLetterAckResult> {
+    if (!Array.isArray(ids) || ids.length === 0) {
+      throw new RangeError("acknowledge requires at least one entry id");
+    }
+    if (ids.length > DEAD_LETTER_MAX_ACK_IDS) {
+      throw new RangeError(
+        `acknowledge accepts at most ${DEAD_LETTER_MAX_ACK_IDS} entry ids (received ${ids.length})`,
+      );
+    }
+
+    const normalizedIds: string[] = [];
+    const requestedSet = new Set<string>();
+    for (const rawId of ids) {
+      if (typeof rawId !== "string" || rawId.trim() === "") {
+        throw new RangeError("acknowledge entry ids must be non-empty strings");
+      }
+      const id = rawId.trim();
+      if (!requestedSet.has(id)) {
+        requestedSet.add(id);
+        normalizedIds.push(id);
+      }
+    }
+
+    const acknowledged: DeadLetterEntry[] = [];
+    const kept: DeadLetterEntry[] = [];
+    const matchedSet = new Set<string>();
+
+    for (const entry of entries) {
+      if (requestedSet.has(entry.id)) {
+        acknowledged.push(entry);
+        matchedSet.add(entry.id);
+      } else {
+        kept.push(entry);
+      }
+    }
+
+    const unmatchedIds = normalizedIds.filter((id) => !matchedSet.has(id));
+
+    if (acknowledged.length > 0) {
+      entries = kept;
+      syncDepth();
+      await persist();
+      console.log(
+        `[dead-letter] acknowledged ${acknowledged.length} entry(s) ` +
+          `(${unmatchedIds.length} unmatched, ${entries.length} remaining)`,
+      );
+    }
+
+    return {
+      acknowledged: acknowledged.map((e) => ({ ...e })),
+      acknowledgedIds: acknowledged.map((e) => e.id),
+      unmatchedIds,
+      remaining: entries.length,
+    };
+  }
+
   return {
     load,
     enqueue,
     flush,
     recoverSelection,
+    acknowledge,
     stats(): DeadLetterStats {
       return { ...stats, depth: entries.length };
     },
