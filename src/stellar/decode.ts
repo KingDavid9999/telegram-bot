@@ -44,6 +44,7 @@ import { getGenericDecoderCapabilityReport } from "./generic-decode.js";
 import type { EventQuarantine } from "./quarantine.js";
 
 export { peekEventName, getGenericDecoderCapabilityReport, DEPTH_LIMIT_REASON, MAX_DECODED_COLLECTION_DEPTH, scValCollectionDepth };
+export { adaptArchivedTypedEvent } from "./archive.js";
 
 /** Which of the two Mimir contracts an event came from. */
 export type ContractSource = "market" | "squad";
@@ -109,6 +110,8 @@ export const SQUAD_SIDE: Record<number, string> = {
 };
 
 export interface EventMeta {
+  /** Optional archive record schema version, present on archived/migrated records. */
+  schemaVersion?: number;
   source: ContractSource;
   contractId: string;
   version: string;

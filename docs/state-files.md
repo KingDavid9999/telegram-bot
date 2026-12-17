@@ -17,6 +17,7 @@ Operational reference describing all on-disk state files maintained by the Mimir
 | **Digest Delivery Journal** | `DIGEST_DELIVERY_FILE` | `./data/digest-delivery.jsonl` | `src/notifications/schedule.ts` | Append with fsync (`open` with `"a"` and `handle.sync()`), atomic compaction | Treated as empty delivery journal on startup. Incomplete multi-page digests start fresh without prior recovery checkpoints. | Malformed or torn lines are safely skipped on read; valid recovery records are retained. |
 | **Send Journal File** | `SEND_JOURNAL_FILE` | `./data/send-journal.jsonl` | `src/notifications/send-journal.ts` | Append (`open(..., "a")` + `fsync`) and bounded atomic compaction (`${SEND_JOURNAL_FILE}.tmp` -> rename) | Treated as empty on boot; no crash-recovery `maybeSent` intents are loaded. | Malformed JSONL lines are skipped rather than failing startup. |
 | **Aggregate Scan Checkpoint** | N/A (caller specified) | `./data/aggregate-checkpoint.json` | `src/stellar/aggregate-checkpoint.ts` | Atomic (write temporary file `${filePath}.tmp` then rename) | Treated as fresh scan: scan reducer starts without prior aggregates or deduplication window. | Rejected with `AggregateScanCheckpointError` on load. Callers can quarantine or re-run scan. |
+| **Event Archive Files** | None (configured directory) | `./data/events/events-*.jsonl` | `src/stellar/archive.ts` | Append to rotating files with `0o600` permissions and explicit `schemaVersion: 1` | Historical archived records prior to deletion are lost. New files created on next append. | Malformed records or unsupported schema versions raise `MalformedArchiveRecordError` or `UnsupportedArchiveVersionError`; `retainCommitted` yields prior valid records. |
 
 ---
 
@@ -112,3 +113,9 @@ Operational reference describing all on-disk state files maintained by the Mimir
 - **Recovery Role**: Persists versioned, bounded reducer state (running volume sums, pending claim creations/resolutions, and a bounded recent event ID dedup window) to allow long-running chain scans to pause and resume without double-counting overlapping replay pages.
 - **Deleted**: Treated as a fresh start; scan commences from its configured start ledger or cursor without resuming prior aggregates.
 - **Corrupt**: Throws typed error (`AggregateScanCheckpointError`, `VolumeSeriesCheckpointError`, or `ResolutionLatencyCheckpointError`) detailing the format or syntax error rather than corrupting state.
+### 8. Event Archive Files
+- **Writer Module**: [`src/stellar/archive.ts`](../src/stellar/archive.ts) (`createEventArchive`, `readArchive`)
+- **Default Path**: Configured archive directory (`events-<timestamp>-<index>.jsonl`)
+- **Write Pattern**: Rotating JSON Lines (`JSONL`) files with `0o600` permissions. Each record is explicitly stamped with `schemaVersion: 1`.
+- **Deleted**: Directory and files are recreated on subsequent append operations.
+- **Corrupt / Unknown Version**: `readArchive` validates JSON and schema versions using migration adapters (`migrateArchivedRecord`, `adaptArchivedTypedEvent`, `adaptArchivedGenericEvent`). Legacy unversioned formats (including `blockTime`, `txIndex`, and unversioned envelopes) are transparently migrated to schema version 1. Unknown schema versions reject and throw `UnsupportedArchiveVersionError` without leaking payload contents; passing `retainCommitted: true` yields valid preceding records.

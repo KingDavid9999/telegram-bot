@@ -95,6 +95,8 @@ export interface GenericEventPayload {
 }
 
 export interface GenericDecodedEvent {
+  /** Optional archive record schema version, present on archived/migrated records. */
+  schemaVersion?: number;
   source: string;
   contractId: string;
   ledger: number;
@@ -1260,3 +1262,4 @@ export function explainGenericEvent(
     decoded,
   };
 }
+export { adaptArchivedGenericEvent } from "./archive.js";
