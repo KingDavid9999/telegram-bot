@@ -25,6 +25,7 @@ import type { PollerPauseResult, PollerResumeResult, PollerStatus } from "../pol
 import type { BroadcastStore } from "./broadcast.js";
 import type { FollowStore } from "../subscriptions/store.js";
 import type { PendingDigestWindow } from "../notifications/digest-preview.js";
+import type { CanonicalEventSummary } from "./events.js";
 
 /** Everything a command handler may need, supplied once by `createBot`. */
 export interface CommandDeps {
@@ -59,6 +60,11 @@ export interface CommandDeps {
    * digest window is configured.
    */
   digestWindow?: PendingDigestWindow | undefined;
+  /** Retained canonical event summaries for `/events`. */
+  recentEvents?:
+    | (() => readonly CanonicalEventSummary[])
+    | readonly CanonicalEventSummary[]
+    | undefined;
 }
 
 /** A slash command handler: grammy's command context plus the bot's deps. */

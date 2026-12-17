@@ -13,6 +13,7 @@ const PUBLIC_LINES = [
   "/about — About this bot",
   "/menu — Show navigation menu",
   "/status — Last\\-seen ledger and watched contracts",
+  "/events — Recent observed contract events",
   "/contracts — Contract ids and explorer links",
   "/filters — Active notification filters and routing",
   "/health — Health assessment and operational readiness",
@@ -56,7 +57,7 @@ for (const operatorId of [null, "42"]) {
       assert.ok(handlers.has(command), `${command} has a handler`);
       assert.ok(description.length >= 1 && description.length <= 256);
     }
-    assert.equal(handlers.size, 15, "disabled operator handlers still enforce authorization");
+    assert.equal(handlers.size, 16, "disabled operator handlers still enforce authorization");
   });
 }
 
