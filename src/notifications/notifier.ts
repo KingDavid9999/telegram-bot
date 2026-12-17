@@ -158,6 +158,18 @@ function resolveChatId(
   return defaultChat;
 }
 
+/**
+ * Resolve the target Telegram chat ID for a given contract source, falling back
+ * to the configured default chat.
+ */
+export function resolveRouteChatId(
+  config: Pick<BotConfig, "chatId"> &
+    Partial<Pick<BotConfig, "marketChatId" | "squadChatId" | "chatIds">>,
+  source?: ContractSource,
+): string {
+  return resolveChatId(config, source);
+}
+
 /** Resolves whether link previews are disabled for a contract source. */
 function resolveLinkPreviewDisabled(
   config: Partial<Pick<BotConfig, "linkPreviewMarket" | "linkPreviewSquad">>,
