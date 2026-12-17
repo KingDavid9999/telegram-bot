@@ -16,6 +16,7 @@
  *   npm run replay -- --from 4226500 --progress-file progress.json --output-file out.jsonl
  *   npm run replay -- --from 4226500 --certificate-file cert.json # deterministic certificate
  *   npm run replay -- --from 4226500 --rpm 120     # rate-limited RPC budget
+ *   npm run replay -- --archive scan.json          # offline from scanner archive
  *
  * Needs no Telegram credentials in dry-run mode (the default). Pass --send to
  * load a full bot config (BOT_TOKEN + TELEGRAM_CHAT_ID) and deliver events.
