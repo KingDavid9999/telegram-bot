@@ -30,7 +30,9 @@ run `npm install` to regenerate the lockfile, and commit both together — drift
 ## Development checks
 
 Run these locally before opening a PR; CI runs the secret scan, the lockfile
-checks, typecheck, build, and the full test suite on every push and pull request.
+checks, typecheck, build, the full test suite, and the offline end-to-end smoke
+test (`node scripts/e2e-smoke.mjs`) on every supported Node version (20, 22, 24)
+for every push and pull request.
 
 ```bash
 npm run scan:secrets  # fail-fast scan for secret-shaped strings (CI runs it first)

@@ -37,6 +37,12 @@ import { createHash } from "node:crypto";
 import { config as loadDotenv, type DotenvConfigOptions } from "dotenv";
 
 import {
+  DEFAULT_HEALTH_PORT,
+  fallbackHealthPort,
+  parseHealthPort,
+  resolveHealthPort,
+} from "./health-port.js";
+import {
   MOCK_BOT_TOKEN,
   MOCK_CHAT_ID,
   MOCK_CURSOR_FILE,
@@ -563,7 +569,7 @@ const DEFAULTS = {
   digestMaxPending: DEFAULT_DIGEST_MAX_PENDING,
   sendJournalFile: "./data/send-journal.jsonl",
   healthHost: "127.0.0.1",
-  healthPort: 8787,
+  healthPort: DEFAULT_HEALTH_PORT,
   // 3× default poll interval — one missed cycle is fine; three is not.
   healthStaleMs: 90_000,
   // Short grace period so stalled health/metrics clients cannot hold shutdown open.
@@ -599,9 +605,7 @@ const DEFAULTS = {
  * not a default local dev value, so the loopback port still wins on a desktop.
  */
 function defaultHealthPort(): number {
-  const port = Number(process.env.PORT);
-  if (Number.isInteger(port) && port > 0) return port;
-  return DEFAULTS.healthPort;
+  return fallbackHealthPort(process.env.PORT);
 }
 
 /** Strkey for a contract: `C` + 55 base32 characters. */
@@ -1251,6 +1255,13 @@ export function loadConfig(): BotConfig {
     }
   }
 
+  const healthPortInput = resolveHealthPort(read("HEALTH_PORT"), process.env.PORT);
+  if (healthPortInput.kind === "invalid") {
+    c.problems.push(
+      `HEALTH_PORT must be an integer between 0 and 65535; got "${healthPortInput.raw}"`,
+    );
+  }
+
   const config: BotConfig = {
     ...stellar,
     locale: locale ?? DEFAULT_LOCALE,
@@ -1318,8 +1329,9 @@ export function loadConfig(): BotConfig {
       read("SEND_JOURNAL_FILE") ?? DEFAULTS.sendJournalFile,
     ),
     healthHost: c.host("HEALTH_HOST", DEFAULTS.healthHost),
-    // Port 0 is the explicit disable switch (min 0).
-    healthPort: c.int("HEALTH_PORT", defaultHealthPort(), 0),
+    // Port 0 is the explicit disable switch; unset falls back to PORT then 8787.
+    healthPort:
+      healthPortInput.kind === "valid" ? healthPortInput.port : defaultHealthPort(),
     healthStaleMs: c.int("HEALTH_STALE_MS", DEFAULTS.healthStaleMs, 0),
     healthShutdownGraceMs: c.int(
       "HEALTH_SHUTDOWN_GRACE_MS",
@@ -1671,14 +1683,11 @@ export const CONFIG_KEYS: readonly ConfigKeySpec[] = [
     key: "HEALTH_PORT",
     secret: false,
     hasBuiltInDefault: true,
-    // Matches `defaultHealthPort()`: a usable platform PORT wins, and only a
-    // non-positive or non-integer one falls through to the built-in 8787.
+    // Matches `fallbackHealthPort()`: only a strictly numeric platform PORT in
+    // 1–65535 wins, otherwise the built-in 8787 supplies the value.
     derivedFrom: {
       key: "PORT",
-      applies: (value) => {
-        const port = Number(value);
-        return Number.isInteger(port) && port > 0;
-      },
+      applies: (value) => parseHealthPort(value, 1).kind === "valid",
     },
   },
   { key: "HEALTH_STALE_MS", secret: false, hasBuiltInDefault: true },

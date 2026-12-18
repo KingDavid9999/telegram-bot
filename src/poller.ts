@@ -53,6 +53,7 @@
  */
 
 import { createHash, randomUUID } from "node:crypto";
+import { constants as fsConstants } from "node:fs";
 import { copyFile, mkdir, readFile, rename, writeFile, unlink } from "node:fs/promises";
 import path from "node:path";
 
@@ -1040,7 +1041,7 @@ export function classifyCursorFsError(err: unknown): {
   return { kind: "io", errnoCode, diagnosticCode: "CURSOR_IO_ERROR" };
 }
 
-/** Stable quarantine path next to the live cursor file (never overwrites). */
+/** Stable first-choice quarantine path next to the live cursor file. */
 export function cursorQuarantinePath(cursorFile: string, at: Date = new Date()): string {
   const stamp = at.toISOString().replace(/[:.]/g, "-");
   return `${cursorFile}.corrupt.${stamp}`;
@@ -1396,35 +1397,41 @@ export function parseCursorFile(raw: string): CursorFile {
 
 /**
  * Move a corrupt cursor file aside so the next save starts clean and operators
- * can inspect the bad file. Returns the quarantine path, or null if rename failed.
+ * can inspect the bad file. Returns the quarantine path, or null if moving failed.
  */
 export async function quarantineCorruptCursorFile(
   cursorFile: string,
   reason: string,
   at: Date = new Date(),
 ): Promise<string | null> {
-  const dest = cursorQuarantinePath(cursorFile, at);
-  try {
-    await rename(cursorFile, dest);
-    Logger.warn(
-      "poller",
-      `[poller] cursor file unreadable, starting cold: quarantined it to ${dest} (${reason})`,
-      { action: "cursor_quarantined", cursorFile, quarantined: dest, reason },
-    );
-    return dest;
-  } catch (err) {
-    Logger.warn(
-      "poller",
-      `[poller] cursor file unreadable, starting cold: could not quarantine ${cursorFile}: ` +
-        `${safeErrorMessage(err, [])}; the file was left in place (${reason})`,
-      {
-        action: "cursor_quarantine_failed",
-        cursorFile,
-        reason,
-        error: safeErrorMessage(err, []),
-      },
-    );
-    return null;
+  const firstChoice = cursorQuarantinePath(cursorFile, at);
+  for (let suffix = 0; ; suffix += 1) {
+    const dest = suffix === 0 ? firstChoice : `${firstChoice}.${suffix}`;
+    try {
+      // Exclusive copy avoids rename() replacing an existing destination.
+      await copyFile(cursorFile, dest, fsConstants.COPYFILE_EXCL);
+      await unlink(cursorFile);
+      Logger.warn(
+        "poller",
+        `[poller] cursor file unreadable, starting cold: quarantined it to ${dest} (${reason})`,
+        { action: "cursor_quarantined", cursorFile, quarantined: dest, reason },
+      );
+      return dest;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === "EEXIST") continue;
+      Logger.warn(
+        "poller",
+        `[poller] cursor file unreadable, starting cold: could not quarantine ${cursorFile}: ` +
+          `${safeErrorMessage(err, [])}; the file was left in place (${reason})`,
+        {
+          action: "cursor_quarantine_failed",
+          cursorFile,
+          reason,
+          error: safeErrorMessage(err, []),
+        },
+      );
+      return null;
+    }
   }
 }
 

@@ -38,7 +38,8 @@
     "decode": "tsx src/decode-cli.ts",
     "doctor": "tsx src/doctor-cli.ts",
     "support-bundle": "tsx src/support-bundle.ts",
-    "rpc-compare": "tsx src/rpc-compare-cli.ts"
+    "rpc-compare": "tsx src/rpc-compare-cli.ts",
+    "scan-diff": "tsx src/scan-diff-cli.ts"
   },
   "c8": {
     "all": true,

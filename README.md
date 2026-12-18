@@ -226,6 +226,30 @@ npm start -- --status          # or: node dist/index.js --status
 safe to run from a health check or a cron job while the bot is running. It exits
 `0` when a snapshot was read and `1` when there is none or it is not valid JSON.
 
+## Process exit codes
+
+The process uses distinct exit statuses so supervisors can distinguish application
+failures from intentional stops:
+
+| Code | Meaning | Supervisor guidance |
+|---:|---|---|
+| `0` | Graceful shutdown after the drain and teardown complete | Treat as a clean stop; restart only under an explicit always/restart policy. |
+| `1` | Fatal startup/runtime error | Alert and fix the cause before retrying. |
+| `2` | Telegram rejected `BOT_TOKEN` | Replace the token before restarting. |
+| `3` | Persistent Stellar RPC failures reached the configured threshold | A bounded automatic restart is expected; alert if it repeats. |
+| `4` | CLI usage/input error | Fix the invocation or input; do not retry unchanged. |
+| `130` | A second `SIGINT` forced exit during the graceful-shutdown drain | Intentional operator stop, not an application crash. |
+| `143` | A second `SIGTERM` forced exit during the graceful-shutdown drain | Intentional stop/deploy termination, not an application crash. |
+
+Statuses `130` and `143` use the POSIX `128 + signal number` convention.
+They are emitted only when the same shutdown signal arrives again while the
+first signal's drain is still running; the second signal deliberately bypasses
+the remaining teardown. Configure supervisors to avoid crash alerts or
+unbounded failure-restart loops for these statuses. A restart should occur only
+if the deployment's explicit policy calls for restarting after an operator or
+platform stop. A forced exit may leave the cursor at its last completed flush,
+so the next run can safely resume from persisted state.
+
 ## Cursor backup and restore
 
 The offline cursor command uses `CURSOR_FILE` from the environment or `.env`
@@ -1272,7 +1296,7 @@ Boot logs the same information as one line, followed by any warnings:
 Configuration (see `.env.example`):
 
 - `HEALTH_HOST` — bind address (default `127.0.0.1`; set to `0.0.0.0` for Docker)
-- `HEALTH_PORT` — TCP port (default `8787`; `0` disables)
+- `HEALTH_PORT` — TCP port `0`–`65535` (default `8787`; falls back to `PORT` when unset; `0` disables; partially numeric values are rejected)
 - `HEALTH_STALE_MS` — degraded if no successful poll within this window after the first success (default `90000`; `0` disables)
 - `HEALTH_AUTH_TOKEN` — optional bearer token for all health/metrics routes; an Authorization header over 4096 UTF-8 bytes (including `Bearer `) is rejected with the same empty `401` as any malformed value
 - `ATOM_FEED_ENABLED` — enable the read-only `GET /atom` feed (default `false`)

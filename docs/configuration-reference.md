@@ -92,7 +92,7 @@ Shareable event archives (JSONL captures produced by the archive helpers) can be
 - **Usage**: run the review on an archive path before sharing it. A non-empty findings list means the archive should be scrubbed before distribution.
 
 ### Health Reporting
-- `HEALTH_HOST` & `HEALTH_PORT`: Binds a local HTTP endpoint for health probes (e.g., Kubernetes liveness probes). Set port to 0 to disable.
+- `HEALTH_HOST` & `HEALTH_PORT`: Binds a local HTTP endpoint for health probes (e.g., Kubernetes liveness probes). `HEALTH_PORT` must be an integer `0`–`65535`; set it to `0` to disable. When unset, the server and the `dist/healthcheck.js` probe both fall back to `PORT` (if it is an integer `1`–`65535`), then `8787`. Partially numeric values such as `8080abc`, `12.5`, or `+80` are rejected.
 - `HEALTH_STALE_MS`: Marks the health endpoint as degraded if no successful poll completes within this window (e.g., 90000ms).
 - `HEALTH_AUTH_TOKEN`: Optional bearer token for all health/metrics routes. Authorization headers over 4096 UTF-8 bytes (including `Bearer `) are rejected with the same empty `401` as other malformed values.
 - `HEALTH_SHUTDOWN_GRACE_MS`: Bounds how long operational HTTP servers (`/health`, `/metrics`) wait for active or stalled client connections during shutdown before force-closing sockets (defaults to `2000` ms; `0` force-closes immediately).
