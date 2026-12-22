@@ -90,6 +90,8 @@ async function fsyncDirectory(fs: DurableFsOps, dir: string): Promise<void> {
  * the directory containing `filePath`. `tmpPath` must be in the same directory
  * as `filePath`. The caller owns directory creation and the temp-file name.
  *
+ * `hooks.afterWrite` runs after the temp file is synced and before the rename.
+ *
  * If writing or fsyncing the temp file fails, the temp file is removed
  * (best-effort) and `filePath` is left untouched.
  */
@@ -98,6 +100,7 @@ export async function writeFileDurable(
   tmpPath: string,
   data: string,
   fs: DurableFsOps = realFs,
+  hooks: { afterWrite?: () => unknown } = {},
 ): Promise<void> {
   try {
     const handle = await fs.open(tmpPath, "w");
@@ -107,6 +110,7 @@ export async function writeFileDurable(
     } finally {
       await handle.close().catch(() => {});
     }
+    await hooks.afterWrite?.();
     await fs.rename(tmpPath, filePath);
   } catch (err) {
     await fs.unlink(tmpPath).catch(() => {});
