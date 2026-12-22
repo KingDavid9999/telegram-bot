@@ -55,6 +55,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { constants as fsConstants } from "node:fs";
 import { copyFile, mkdir, readFile, writeFile, unlink } from "node:fs/promises";
+import { reportLeftoverTempFiles } from "./utils/stateFile.js";
 import path from "node:path";
 
 import type { rpc } from "@stellar/stellar-sdk";
@@ -1768,9 +1769,12 @@ export async function writeBackupMetadata(
   metadata: CursorBackupMetadata,
 ): Promise<void> {
   const metaPath = cursorBackupMetadataPath(cursorFile);
-  const tmp = `${metaPath}.tmp-${process.pid}-${randomUUID()}`;
   await mkdir(path.dirname(metaPath), { recursive: true });
-  await writeFileDurable(metaPath, tmp, `${JSON.stringify(metadata, null, 2)}\n`);
+  await writeFileDurable(
+    metaPath,
+    `${metaPath}.tmp-${process.pid}-${randomUUID()}`,
+    `${JSON.stringify(metadata, null, 2)}\n`,
+  );
 }
 
 export async function readBackupMetadata(cursorFile: string): Promise<CursorBackupMetadata | null> {
@@ -2715,8 +2719,7 @@ export function createPoller(deps: PollerDeps) {
 
     try {
       await mkdir(path.dirname(countersFile), { recursive: true });
-      const tmp = `${countersFile}.tmp`;
-      await writeFileDurable(countersFile, tmp, `${JSON.stringify(payload, null, 2)}\n`);
+      await writeFileDurable(countersFile, `${countersFile}.tmp`, `${JSON.stringify(payload, null, 2)}\n`);
       countersDirty = false;
       return true;
     } catch (err) {
@@ -2980,11 +2983,13 @@ export function createPoller(deps: PollerDeps) {
       await mkdir(path.dirname(config.cursorFile), { recursive: true });
       // Write-then-rename: a crash mid-write must not leave a truncated file
       // that sends the next start back to the beginning of the retained window.
-      const tmp = `${config.cursorFile}.tmp`;
-      await writeFileDurable(config.cursorFile, tmp, `${JSON.stringify(payload, null, 2)}
-`, undefined, {
-        afterWrite: () => deps.onStateWriteCheckpoint?.("cursor-temp-written"),
-      });
+      await writeFileDurable(
+        config.cursorFile,
+        `${config.cursorFile}.tmp`,
+        `${JSON.stringify(payload, null, 2)}\n`,
+        undefined,
+        { afterWrite: () => deps.onStateWriteCheckpoint?.("cursor-temp-written") },
+      );
       await deps.onStateWriteCheckpoint?.("cursor-renamed");
       // Copy the committed file to the backup. `copyFile` is not atomic
       // cross-filesystem, but the backup is always at least one generation
@@ -4421,6 +4426,15 @@ export function createPoller(deps: PollerDeps) {
         };
         process.on("SIGINT", earlySignalHandlers.SIGINT);
         process.on("SIGTERM", earlySignalHandlers.SIGTERM);
+      }
+
+      try {
+        await reportLeftoverTempFiles(
+          [config.cursorFile, config.countersFile, cursorBackupMetadataPath(config.cursorFile)],
+          (message, fields) => Logger.warn("poller", message, fields),
+        );
+      } catch {
+        // Best-effort diagnostic only; startup must not fail on it.
       }
 
       try {

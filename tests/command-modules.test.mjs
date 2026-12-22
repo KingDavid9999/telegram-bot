@@ -42,6 +42,7 @@ const MENU = [
   "activity",
   "claim",
   "closing",
+  "fees",
   "audit",
   "contracts",
   "filters",
@@ -56,7 +57,7 @@ const MENU = [
   "follows",
 ];
 
-const OPERATOR_ONLY = ["audit", "pause", "resume"];
+const OPERATOR_ONLY = ["fees", "audit", "pause", "resume"];
 
 function baseConfig(overrides = {}) {
   return {
